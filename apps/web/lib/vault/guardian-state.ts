@@ -19,6 +19,8 @@ export interface GuardianRecommendationSnapshot {
   localCurrency?: string;
   /** USD obligation for purchase-cycle protection (distinct from tradeAmountUSD) */
   targetAmountUsd?: number;
+  /** Optional per-payment protection ceiling; absence means the payment amount itself. */
+  maxProtectionAmountUsd?: number;
   contract?: GuardianRecommendationContract;
   /**
    * Notional size of the swap in USD — the amount actually spent. This is

@@ -84,6 +84,7 @@ export function usePurchaseCycles(
       targetCurrency: string;
       paymentDate: string;
       targetAmountUsd: number;
+      maxProtectionAmountUsd?: number | null;
       lastReport?: CycleReportSnapshot;
       monitoringEnabled?: boolean;
       label?: string;
@@ -122,6 +123,7 @@ export function usePurchaseCycles(
         targetCurrency?: string;
         paymentDate?: string;
         targetAmountUsd?: number;
+        maxProtectionAmountUsd?: number | null;
       },
     ) => {
       if (!userAddress) return null;

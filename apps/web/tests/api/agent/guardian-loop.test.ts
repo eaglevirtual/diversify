@@ -446,6 +446,37 @@ describe('Phase 5: cycle-aware Guardian execution integration', () => {
     expect(cogneeMemoryService.persistInteraction).not.toHaveBeenCalled();
   });
 
+  it('executes only the capped protection amount for partial payment coverage', async () => {
+    const { rebalance } = setupTestMocks({
+      autoExecuteCycleProtection: true,
+      cycleDoc: {
+        _id: 'cycle1',
+        userAddress: '0xUSER',
+        localCurrency: 'KES',
+        targetCurrency: 'USD',
+        paymentDate: new Date(Date.now() + 7 * 86400 * 1000),
+        targetAmountUsd: 5000,
+        maxProtectionAmountUsd: 2000,
+        monitoringEnabled: true,
+        status: 'active',
+      },
+      recommendationQueue: [buildCycleRecommendation()],
+      vaultAllocations: [{ token: 'KESm', valueUSD: 2500, chainId: 42220 }],
+    });
+
+    const mod = await import('@/pages/api/agent/guardian-loop');
+    const body = await runTick(mod);
+
+    expect(body.executionsSucceeded).toBe(1);
+    const [, recs] = rebalance.mock.calls[0];
+    expect(recs[0]).toMatchObject({
+      tokenIn: 'KESm',
+      tokenOut: 'cUSD',
+      estimatedAmountUSD: 2000,
+    });
+    expect(recs[0].reason).toMatch(/\$2,000 of the \$5,000 payment/);
+  });
+
   it('a protected cycle cannot execute twice across consecutive cron ticks', async () => {
     const { rebalance } = setupTestMocks({
       autoExecuteCycleProtection: true,

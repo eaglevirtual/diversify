@@ -3,6 +3,11 @@
  */
 
 import type { DataProvenance, GuardianRecommendationContract } from '../../types/guardian-protection';
+import {
+  formatPaymentProtectionBound,
+  formatUsdAmount,
+  resolvePaymentProtectionBound,
+} from '../fx-drag/payment-protection';
 
 export interface PortfolioSwapContractInput {
   fromToken: string;
@@ -39,6 +44,8 @@ export interface CycleProtectionContractInput {
   paymentDate: string;
   daysUntilPayment: number;
   targetAmountUsd: number;
+  /** Optional per-payment ceiling. Defaults to the payment amount itself. */
+  maxProtectionAmountUsd?: number;
   dragLine?: string;
   protectionCostLine?: string;
   provenance?: DataProvenance;
@@ -161,6 +168,14 @@ export function buildCycleProtectionContract(
       : input.daysUntilPayment <= 14
         ? 'Payment is within two weeks'
         : 'Upcoming payment on your calendar';
+  const protectionBound = resolvePaymentProtectionBound({
+    targetAmountUsd: input.targetAmountUsd,
+    maxProtectionAmountUsd: input.maxProtectionAmountUsd,
+  });
+  const boundLine = formatPaymentProtectionBound(protectionBound);
+  const sizedProposal = protectionBound.partialCoverage
+    ? `Review protection sized to at most ${formatUsdAmount(protectionBound.effectiveProtectionAmountUsd)} of the ${formatUsdAmount(protectionBound.targetAmountUsd)} payment before the payment date.`
+    : `Review protection sized to at most the full ${formatUsdAmount(protectionBound.targetAmountUsd)} payment before the payment date.`;
 
   return {
     lifecycleState: input.monitoringEnabled ? 'proposed' : 'estimated',
@@ -168,13 +183,14 @@ export function buildCycleProtectionContract(
     whyItMatters:
       'You need purchasing power on the payment date — not a currency speculation bet.',
     proposal: input.monitoringEnabled
-      ? 'Review protecting local-currency proceeds until the payment date.'
+      ? sizedProposal
       : 'Enable cycle monitoring after you understand the scenario to receive timely proposals.',
-    guardianBounds:
+    guardianBounds: `${boundLine} ${
       input.guardianBounds ??
       (input.monitoringEnabled
         ? 'Guardian proposes only — you approve each move within your daily limit.'
-        : 'Monitoring off — Guardian will not propose cycle moves.'),
+        : 'Monitoring off — Guardian will not propose cycle moves.')
+    }`,
     costsAndRisks:
       `${input.dragLine ?? 'FX drag depends on timing, spread, and fees.'}${
         input.protectionCostLine ? ` ${input.protectionCostLine}` : ''

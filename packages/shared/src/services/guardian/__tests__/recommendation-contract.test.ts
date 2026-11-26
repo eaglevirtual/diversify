@@ -127,6 +127,33 @@ describe('recommendation-contract builders', () => {
     expect(c.whyItMatters).toContain('purchasing power');
   });
 
+  it('cycle contract names the payment cap as the binding constraint for partial coverage', () => {
+    const c = buildCycleProtectionContract({
+      localCurrency: 'GHS',
+      targetCurrency: 'USD',
+      paymentDate: '2026-09-01',
+      daysUntilPayment: 7,
+      targetAmountUsd: 5000,
+      maxProtectionAmountUsd: 2000,
+      monitoringEnabled: true,
+    });
+    expect(c.proposal).toContain('$2,000 of the $5,000 payment');
+    expect(c.guardianBounds).toContain('your payment cap sets the maximum');
+  });
+
+  it('cycle contract treats the payment amount itself as the default ceiling', () => {
+    const c = buildCycleProtectionContract({
+      localCurrency: 'GHS',
+      targetCurrency: 'USD',
+      paymentDate: '2026-09-01',
+      daysUntilPayment: 7,
+      targetAmountUsd: 5000,
+      monitoringEnabled: true,
+    });
+    expect(c.proposal).toContain('at most the full $5,000 payment');
+    expect(c.guardianBounds).toContain('the payment amount sets the ceiling');
+  });
+
   it('cycle contract uses real cycleId when provided so the drawer can focus it', () => {
     const c = buildCycleProtectionContract({
       localCurrency: 'GHS',

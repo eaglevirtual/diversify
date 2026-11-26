@@ -65,23 +65,37 @@ export async function runCycleMonitor(now = new Date()): Promise<CycleMonitorSum
           ? `Guardian proposes within your $${dailyLimit}/day limit — you approve each move.`
           : 'No daily limit set — proposal only.';
 
-    const contract = buildCycleProtectionContract({
-      localCurrency: cycle.localCurrency,
-      targetCurrency: cycle.targetCurrency,
-      paymentDate: paymentIso,
-      daysUntilPayment: daysUntil,
-      targetAmountUsd: cycle.targetAmountUsd,
-      dragLine: cycle.lastReport?.dragLine,
-      protectionCostLine: cycle.lastReport?.protectionCostLine,
-      provenance: cycle.lastReport?.provenance as Parameters<typeof buildCycleProtectionContract>[0]['provenance'],
-      guardianBounds,
-      monitoringEnabled: true,
-      // Pass the saved MongoDB ObjectId so the drawer's open_cycle_review
-      // handler focuses the exact cycle in PaymentCycleReport, instead of
-      // the previous synthetic `${local}-${target}-${paymentDate}` key
-      // that did not match any cycle in the list.
-      cycleId: String(cycle._id),
-    });
+    let contract: ReturnType<typeof buildCycleProtectionContract>;
+    try {
+      contract = buildCycleProtectionContract({
+        localCurrency: cycle.localCurrency,
+        targetCurrency: cycle.targetCurrency,
+        paymentDate: paymentIso,
+        daysUntilPayment: daysUntil,
+        targetAmountUsd: cycle.targetAmountUsd,
+        maxProtectionAmountUsd: cycle.maxProtectionAmountUsd,
+        dragLine: cycle.lastReport?.dragLine,
+        protectionCostLine: cycle.lastReport?.protectionCostLine,
+        provenance: cycle.lastReport?.provenance as Parameters<typeof buildCycleProtectionContract>[0]['provenance'],
+        guardianBounds,
+        monitoringEnabled: true,
+        // Pass the saved MongoDB ObjectId so the drawer's open_cycle_review
+        // handler focuses the exact cycle in PaymentCycleReport, instead of
+        // the previous synthetic `${local}-${target}-${paymentDate}` key
+        // that did not match any cycle in the list.
+        cycleId: String(cycle._id),
+      });
+    } catch (err) {
+      // A malformed legacy/direct-write cycle must never take down the whole
+      // monitor or be reinterpreted as broader authority. Skip only that cycle.
+      console.warn(
+        `[cycle-monitor] invalid protection bound for ${cycle.userAddress}/${String(cycle._id)}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      results.push({ userAddress: cycle.userAddress, cycleId: String(cycle._id), status: 'invalid_protection_bound' });
+      continue;
+    }
 
     const proposal = {
       capturedAt: new Date().toISOString(),
@@ -95,6 +109,7 @@ export async function runCycleMonitor(now = new Date()): Promise<CycleMonitorSum
       paymentDate: paymentIso,
       localCurrency: cycle.localCurrency,
       targetAmountUsd: cycle.targetAmountUsd,
+      maxProtectionAmountUsd: cycle.maxProtectionAmountUsd,
       // Advisory-only — no tradeAmountUSD, so never auto-executable.
       executionEligibility: 'manual_review' as const,
       contract,
@@ -106,11 +121,24 @@ export async function runCycleMonitor(now = new Date()): Promise<CycleMonitorSum
       : existing?.latestRecommendation
         ? [existing.latestRecommendation]
         : [];
-    const alreadyQueued = queue.some(
+    const existingProposal = queue.find(
       (r) => recommendationIdentityKey(r) === recommendationIdentityKey(proposal),
     );
-    if (alreadyQueued) {
-      results.push({ userAddress: cycle.userAddress, cycleId: String(cycle._id), status: 'already_queued' });
+    if (existingProposal) {
+      const termsUnchanged =
+        existingProposal.paymentDate === proposal.paymentDate &&
+        existingProposal.localCurrency === proposal.localCurrency &&
+        existingProposal.targetAmountUsd === proposal.targetAmountUsd &&
+        (existingProposal.maxProtectionAmountUsd ?? undefined) === (proposal.maxProtectionAmountUsd ?? undefined);
+      if (termsUnchanged) {
+        results.push({ userAddress: cycle.userAddress, cycleId: String(cycle._id), status: 'already_queued' });
+        continue;
+      }
+      // Payment terms are the authority boundary. If the user narrowed them,
+      // replace the queued artifact rather than letting stale copy promise
+      // broader protection than the live cycle permits.
+      await enqueueRecommendation(cycle.userAddress, proposal);
+      results.push({ userAddress: cycle.userAddress, cycleId: String(cycle._id), status: 'reproposed_terms_changed' });
       continue;
     }
 

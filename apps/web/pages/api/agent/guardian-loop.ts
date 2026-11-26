@@ -526,7 +526,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           recommendation = {
             ...candidate,
             executionEligibility: 'guardian_eligible',
-            tradeAmountUSD: cycleCtx.cycle.targetAmountUsd,
+            tradeAmountUSD: cycleCtx.protectionAmountUsd,
             targetToken: cycleCtx.targetToken,
             confidence: cycleCtx.daysUntil <= 7 ? 0.75 : 0.6,
           };
@@ -538,8 +538,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           const remainingTotal = perm.spendingLimitUSD - perm.totalSpentUSD;
           const allowedActions = perm.allowedActions ?? [];
           if (
-            cycleCtx.cycle.targetAmountUsd > remainingToday ||
-            cycleCtx.cycle.targetAmountUsd > remainingTotal ||
+            cycleCtx.protectionAmountUsd > remainingToday ||
+            cycleCtx.protectionAmountUsd > remainingTotal ||
             (!allowedActions.includes('swap') && !allowedActions.includes('rebalance'))
           ) {
             recommendation = null;
@@ -547,14 +547,14 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
             trackDecline(
               userAddress,
               'cycle_outside_permission_bounds',
-              'The full cycle amount does not fit the signed action, daily, and total permission bounds',
+              'The capped payment-protection amount does not fit the signed action, daily, and total permission bounds',
               candidate,
             );
             results.push({
               userAddress,
               action: 'skip',
               status: 'cycle_outside_permission_bounds',
-              reason: 'The full cycle amount does not fit the signed action, daily, and total permission bounds',
+              reason: 'The capped payment-protection amount does not fit the signed action, daily, and total permission bounds',
             });
             continue;
           }
@@ -682,9 +682,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       // window if they threw.
       const execStartedAt = Date.now();
       try {
-        // cUSD is 18 decimals. Convert the USD notional to wei via integer
-        // micro-USD math (6 dp) to keep cent precision without float drift at
-        // 18 decimals. floor() so we never round UP past the daily limit.
+        // Generic cUSD funding is 18 decimals. Convert the USD notional to wei
+        // via integer micro-USD math (6 dp) to keep cent precision without
+        // float drift at 18 decimals. floor() so we never round UP past the
+        // daily limit. Boundary: local-stable cycle inputs are still priced as
+        // if token units were USD units here; docs/plan.md tracks the required
+        // verified FX/Mento-quote conversion before real-money reliance.
         const amountInWei = (BigInt(Math.floor(tradeAmountUSD * 1_000_000)) * 1_000_000_000_000n).toString();
 
         const executionPlan = cycleExecution?.executionPlan;
@@ -700,7 +703,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           // ("Auto-protected KES→USD cycle: ...") so the proof feed tells a
           // supplier-payment story rather than a generic rebalance story.
           reason: cycleExecution
-            ? `Auto-protected ${cycleExecution.cycle.localCurrency}\u2192USD cycle: ~$${tradeAmountUSD} \u2192 ${targetToken} as payment approaches on ${cycleExecution.cycle.paymentDateIso} (${cycleExecution.daysUntil}d remaining).`
+            ? cycleExecution.reasoning
             : (recommendation.oneLiner || `Guardian auto-execute: ${recommendation.reasoning || 'AI-recommended rebalance'}`),
           estimatedAmountUSD: tradeAmountUSD,
         }];

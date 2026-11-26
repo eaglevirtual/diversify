@@ -7,6 +7,7 @@ import connectDB from '@/lib/mongodb';
 import { PurchaseCycle } from '@/models/PurchaseCycle';
 import { rateLimit, getClientIp } from '@/lib/rate-limit';
 import { serializePurchaseCycle } from '@/lib/purchase-cycle-serialize';
+import { isValidPaymentAmountUsd, isValidPaymentProtectionCap } from '@diversifi/shared/src/services/fx-drag/payment-protection';
 import type { PurchaseCycleRecord } from '@diversifi/shared/src/types/purchase-cycle';
 import { requireWalletAuth } from '@/lib/require-wallet-auth';
 
@@ -73,13 +74,18 @@ export default async function handler(
       targetCurrency,
       paymentDate,
       targetAmountUsd,
+      maxProtectionAmountUsd,
       monitoringEnabled,
       lastReport,
       status,
     } = req.body ?? {};
 
     if (cycleId && typeof cycleId === 'string') {
+      const existing = await PurchaseCycle.findOne({ _id: cycleId, userAddress }).lean();
+      if (!existing) return res.status(404).json({ error: 'Cycle not found' });
+
       const updates: Record<string, unknown> = {};
+      const unsets: Record<string, unknown> = {};
       if (typeof monitoringEnabled === 'boolean') updates.monitoringEnabled = monitoringEnabled;
       if (status === 'cancelled') {
         updates.status = 'cancelled';
@@ -93,9 +99,6 @@ export default async function handler(
             error: 'Confirming payment requires paymentOutcome.achievedLocalAmount > 0',
           });
         }
-        const existing = await PurchaseCycle.findOne({ _id: cycleId, userAddress }).lean();
-        if (!existing) return res.status(404).json({ error: 'Cycle not found' });
-
         const achievedRate =
           typeof outcome?.achievedRate === 'number' && outcome.achievedRate > 0
             ? outcome.achievedRate
@@ -143,7 +146,37 @@ export default async function handler(
       if (typeof localCurrency === 'string') updates.localCurrency = localCurrency.toUpperCase();
       if (typeof targetCurrency === 'string') updates.targetCurrency = targetCurrency.toUpperCase();
       if (typeof paymentDate === 'string') updates.paymentDate = new Date(paymentDate);
-      if (typeof targetAmountUsd === 'number' && targetAmountUsd > 0) updates.targetAmountUsd = targetAmountUsd;
+      if (targetAmountUsd !== undefined) {
+        if (!isValidPaymentAmountUsd(targetAmountUsd)) {
+          return res.status(400).json({ error: 'targetAmountUsd must be a positive whole-cent USD amount' });
+        }
+        updates.targetAmountUsd = targetAmountUsd;
+      }
+
+      const nextTargetAmountUsd =
+        typeof updates.targetAmountUsd === 'number' ? updates.targetAmountUsd : existing.targetAmountUsd;
+      if (maxProtectionAmountUsd !== undefined) {
+        if (maxProtectionAmountUsd === null) {
+          // Null is an explicit clear: no payment-specific cap, so the payment
+          // amount itself remains the outer ceiling. Omitting the field leaves
+          // an existing narrower cap untouched.
+          unsets.maxProtectionAmountUsd = '';
+        } else if (!isValidPaymentProtectionCap(maxProtectionAmountUsd, nextTargetAmountUsd)) {
+          return res.status(400).json({
+            error: 'maxProtectionAmountUsd must be a positive whole-cent amount no more than targetAmountUsd',
+          });
+        } else {
+          updates.maxProtectionAmountUsd = maxProtectionAmountUsd;
+        }
+      } else if (
+        typeof existing.maxProtectionAmountUsd === 'number' &&
+        existing.maxProtectionAmountUsd > nextTargetAmountUsd
+      ) {
+        // Lowering the payment amount may clamp the cap downward, but a cap
+        // is never widened implicitly.
+        updates.maxProtectionAmountUsd = nextTargetAmountUsd;
+      }
+
       if (lastReport) updates.lastReport = {
         ...lastReport,
         computedAt: lastReport.computedAt ? new Date(lastReport.computedAt) : new Date(),
@@ -151,7 +184,10 @@ export default async function handler(
 
       const updated = await PurchaseCycle.findOneAndUpdate(
         { _id: cycleId, userAddress },
-        { $set: updates },
+        {
+          $set: updates,
+          ...(Object.keys(unsets).length > 0 ? { $unset: unsets } : {}),
+        },
         { new: true },
       );
       if (!updated) return res.status(404).json({ error: 'Cycle not found' });
@@ -161,10 +197,19 @@ export default async function handler(
     if (
       typeof localCurrency !== 'string' ||
       typeof paymentDate !== 'string' ||
-      typeof targetAmountUsd !== 'number' ||
-      targetAmountUsd <= 0
+      !isValidPaymentAmountUsd(targetAmountUsd)
     ) {
-      return res.status(400).json({ error: 'localCurrency, paymentDate, and targetAmountUsd required' });
+      return res.status(400).json({ error: 'localCurrency, paymentDate, and a positive whole-cent targetAmountUsd are required' });
+    }
+
+    if (
+      maxProtectionAmountUsd !== undefined &&
+      maxProtectionAmountUsd !== null &&
+      !isValidPaymentProtectionCap(maxProtectionAmountUsd, targetAmountUsd)
+    ) {
+      return res.status(400).json({
+        error: 'maxProtectionAmountUsd must be a positive whole-cent amount no more than targetAmountUsd',
+      });
     }
 
     const normalizedLocal = localCurrency.toUpperCase();
@@ -172,6 +217,31 @@ export default async function handler(
     const normalizedPaymentDate = new Date(paymentDate);
     // Only upsert active cycles — never resurrect payment_due without an
     // explicit reopen. Due cycles must be confirmed or cancelled first.
+    const createUpdate: Record<string, unknown> = {
+      $set: {
+        label: typeof label === 'string' ? label.slice(0, 120) : 'Upcoming payment',
+        targetAmountUsd,
+        ...(typeof maxProtectionAmountUsd === 'number' ? { maxProtectionAmountUsd } : {}),
+        monitoringEnabled: monitoringEnabled === true,
+        status: 'active',
+        lastReport: lastReport
+          ? {
+              ...lastReport,
+              computedAt: lastReport.computedAt ? new Date(lastReport.computedAt) : new Date(),
+            }
+          : undefined,
+      },
+      $setOnInsert: {
+        userAddress,
+        localCurrency: normalizedLocal,
+        targetCurrency: normalizedTarget,
+        paymentDate: normalizedPaymentDate,
+      },
+    };
+    if (maxProtectionAmountUsd === null) {
+      createUpdate.$unset = { maxProtectionAmountUsd: '' };
+    }
+
     const created = await PurchaseCycle.findOneAndUpdate(
       {
         userAddress,
@@ -180,30 +250,26 @@ export default async function handler(
         paymentDate: normalizedPaymentDate,
         status: 'active',
       },
-      {
-        $set: {
-          label: typeof label === 'string' ? label.slice(0, 120) : 'Upcoming payment',
-          targetAmountUsd,
-          monitoringEnabled: monitoringEnabled === true,
-          status: 'active',
-          lastReport: lastReport
-            ? {
-                ...lastReport,
-                computedAt: lastReport.computedAt ? new Date(lastReport.computedAt) : new Date(),
-              }
-            : undefined,
-        },
-        $setOnInsert: {
-          userAddress,
-          localCurrency: normalizedLocal,
-          targetCurrency: normalizedTarget,
-          paymentDate: normalizedPaymentDate,
-        },
-      },
+      createUpdate,
       { new: true, upsert: true },
     );
 
-    return res.status(200).json({ cycle: serializePurchaseCycle(created) });
+    let result = created;
+    if (
+      maxProtectionAmountUsd === undefined &&
+      typeof created.maxProtectionAmountUsd === 'number' &&
+      created.maxProtectionAmountUsd > targetAmountUsd
+    ) {
+      // Updating an existing payment downward may narrow its cap. The reverse
+      // never happens implicitly: widening protection requires an explicit cap.
+      result = await PurchaseCycle.findOneAndUpdate(
+        { _id: created._id, userAddress },
+        { $set: { maxProtectionAmountUsd: targetAmountUsd } },
+        { new: true },
+      ) ?? created;
+    }
+
+    return res.status(200).json({ cycle: serializePurchaseCycle(result) });
   }
 
   res.setHeader('Allow', 'GET, POST');

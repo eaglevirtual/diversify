@@ -56,6 +56,7 @@ function buildCycleDoc(overrides: Partial<{
   paymentDate: Date;
   localCurrency: string;
   targetAmountUsd: number;
+  maxProtectionAmountUsd?: number;
   userAddress: string;
   cycleProtectionExecutionStatus: string;
 }> = {}) {
@@ -95,12 +96,37 @@ describe('deriveCycleExecutionPlan', () => {
       kind: 'ready',
       plan: {
         chainId: CELO,
+        amountUsd: 5000,
         tokenIn: 'KESm',
         tokenInAddress: '0xKESM',
         tokenOut: 'cUSD',
         tokenOutAddress: '0xCUSD',
       },
     });
+  });
+
+  it('a lower payment cap sizes the executable plan and can make partial coverage fundable', () => {
+    const result = deriveCycleExecutionPlan({
+      localCurrency: 'KES',
+      targetAmountUsd: 5000,
+      maxProtectionAmountUsd: 2000,
+      permissionChainId: CELO,
+      allocations: [{ token: 'KESm', valueUSD: 2500, chainId: CELO }],
+    });
+    expect(result.kind).toBe('ready');
+    if (result.kind === 'ready') expect(result.plan.amountUsd).toBe(2000);
+  });
+
+  it('rejects a payment cap that exceeds the payment instead of widening authority', () => {
+    const result = deriveCycleExecutionPlan({
+      localCurrency: 'KES',
+      targetAmountUsd: 5000,
+      maxProtectionAmountUsd: 5000.01,
+      permissionChainId: CELO,
+      allocations: KES_VAULT.allocations,
+    });
+    expect(result.kind).toBe('unsupported');
+    if (result.kind === 'unsupported') expect(result.reason).toMatch(/cannot exceed/);
   });
 
   it('maps every supported local currency to its Mento funding token', () => {
@@ -235,6 +261,7 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.context.targetToken).toBe('cUSD');
     expect(result.context.executionPlan).toEqual({
       chainId: CELO,
+      amountUsd: 5000,
       tokenIn: 'KESm',
       tokenInAddress: '0xKESM',
       tokenOut: 'cUSD',
@@ -243,6 +270,17 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.context.daysUntil).toBe(7);
     expect(result.context.reasoning).toMatch(/Auto-protected KES/);
     expect(result.context.reasoning).toMatch(/5,000/);
+  });
+
+  it('carries the capped protection amount separately from the full payment amount', async () => {
+    mockFindOne(buildCycleDoc({ maxProtectionAmountUsd: 2000 }));
+    const result = await loadCycleForExecution('0xUSER', 'cycle1', KES_VAULT, NOW);
+    expect(result.kind).toBe('ready');
+    if (result.kind !== 'ready') return;
+    expect(result.context.cycle.targetAmountUsd).toBe(5000);
+    expect(result.context.protectionAmountUsd).toBe(2000);
+    expect(result.context.executionPlan.amountUsd).toBe(2000);
+    expect(result.context.reasoning).toMatch(/\$2,000 of the \$5,000 payment/);
   });
 
   it('returns kind="unsupported" (advisory) when the vault cannot fund the plan', async () => {

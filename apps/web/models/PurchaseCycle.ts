@@ -38,6 +38,7 @@ export interface IPurchaseCycle extends Document {
   targetCurrency: string;
   paymentDate: Date;
   targetAmountUsd: number;
+  maxProtectionAmountUsd?: number;
   monitoringEnabled: boolean;
   cycleProtectionExecutionStatus?: CycleProtectionExecutionStatus;
   cycleProtectionClaimedAt?: Date;
@@ -87,6 +88,7 @@ const PurchaseCycleSchema = new Schema<IPurchaseCycle>(
     targetCurrency: { type: String, required: true, uppercase: true, maxlength: 3, default: 'USD' },
     paymentDate: { type: Date, required: true },
     targetAmountUsd: { type: Number, required: true, min: 0 },
+    maxProtectionAmountUsd: { type: Number, min: 0 },
     monitoringEnabled: { type: Boolean, default: false },
     cycleProtectionExecutionStatus: {
       type: String,

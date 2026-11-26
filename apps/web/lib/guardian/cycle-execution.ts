@@ -14,6 +14,10 @@
 
 import { PurchaseCycle } from '@/models/PurchaseCycle';
 import { CELO_TOKEN_ADDRESS_BY_SYMBOL } from '@diversifi/shared/src/config/celo-tokens';
+import {
+  formatUsdAmount,
+  resolvePaymentProtectionBound,
+} from '@diversifi/shared/src/services/fx-drag/payment-protection';
 
 /** Maximum days-before-payment the Guardian will auto-execute a cycle. */
 export const CYCLE_AUTO_EXECUTION_WINDOW_DAYS = 14;
@@ -41,6 +45,8 @@ export interface CycleVaultAllocation {
 
 export interface CycleExecutionPlan {
   chainId: number;
+  /** Capped payment-protection amount in USD notional. */
+  amountUsd: number;
   tokenIn: string;
   tokenInAddress: string;
   tokenOut: 'cUSD';
@@ -50,6 +56,7 @@ export interface CycleExecutionPlan {
 export function deriveCycleExecutionPlan(args: {
   localCurrency: string | null | undefined;
   targetAmountUsd: number;
+  maxProtectionAmountUsd?: number | null;
   permissionChainId: number | null | undefined;
   allocations: CycleVaultAllocation[] | null | undefined;
 }): { kind: 'ready'; plan: CycleExecutionPlan } | { kind: 'unsupported'; reason: string } {
@@ -69,17 +76,31 @@ export function deriveCycleExecutionPlan(args: {
     return { kind: 'unsupported', reason: `No verified Celo token addresses for ${tokenIn} → cUSD` };
   }
 
+  let protectionAmountUsd: number;
+  try {
+    protectionAmountUsd = resolvePaymentProtectionBound({
+      targetAmountUsd: args.targetAmountUsd,
+      maxProtectionAmountUsd: args.maxProtectionAmountUsd,
+    }).effectiveProtectionAmountUsd;
+  } catch (err) {
+    return {
+      kind: 'unsupported',
+      reason: err instanceof Error ? err.message : 'Invalid payment protection bound',
+    };
+  }
+
   const allocation = args.allocations?.find(
     (item) => item.chainId === CELO_MAINNET_CHAIN_ID && item.token.toLowerCase() === tokenIn.toLowerCase(),
   );
-  if (!allocation || allocation.valueUSD < args.targetAmountUsd) {
-    return { kind: 'unsupported', reason: `Vault does not hold enough ${tokenIn} for the full cycle amount` };
+  if (!allocation || allocation.valueUSD < protectionAmountUsd) {
+    return { kind: 'unsupported', reason: `Vault does not hold enough ${tokenIn} for the protected payment amount` };
   }
 
   return {
     kind: 'ready',
     plan: {
       chainId: CELO_MAINNET_CHAIN_ID,
+      amountUsd: protectionAmountUsd,
       tokenIn,
       tokenInAddress,
       tokenOut: 'cUSD',
@@ -99,6 +120,8 @@ export interface CycleExecutionContext {
     paymentDateIso: string;
   };
   targetToken: string;
+  /** Effective capped amount this execution may use. */
+  protectionAmountUsd: number;
   executionPlan: CycleExecutionPlan;
   /** Cycle-specific on-chain reasoning copy (logged on the ledger hash). */
   reasoning: string;
@@ -169,12 +192,15 @@ export async function loadCycleForExecution(
   const executionPlan = deriveCycleExecutionPlan({
     localCurrency: cycle.localCurrency,
     targetAmountUsd: cycle.targetAmountUsd,
+    maxProtectionAmountUsd: cycle.maxProtectionAmountUsd,
     permissionChainId: vault.chainId,
     allocations: vault.allocations,
   });
   if (executionPlan.kind === 'unsupported') return executionPlan;
-  const amountUsd = cycle.targetAmountUsd;
-  const reasoning = `Auto-protected ${cycle.localCurrency}\u2192USD cycle ($${amountUsd.toLocaleString()} due ${paymentIso}, ${daysUntil}d remaining). User opted in to cycle auto-execution.`;
+  const amountUsd = executionPlan.plan.amountUsd;
+  const totalUsd = cycle.targetAmountUsd;
+  const partialLine = amountUsd < totalUsd ? ` of the ${formatUsdAmount(totalUsd)} payment` : '';
+  const reasoning = `Auto-protected ${cycle.localCurrency}\u2192USD cycle: ${formatUsdAmount(amountUsd)}${partialLine} due ${paymentIso}, ${daysUntil}d remaining. User opted in to cycle auto-execution within the payment cap.`;
   return {
     kind: 'ready',
     context: {
@@ -183,10 +209,11 @@ export async function loadCycleForExecution(
         userAddress: cycle.userAddress,
         localCurrency: cycle.localCurrency,
         targetCurrency: cycle.targetCurrency,
-        targetAmountUsd: amountUsd,
+        targetAmountUsd: totalUsd,
         paymentDateIso: paymentIso,
       },
       targetToken: executionPlan.plan.tokenOut,
+      protectionAmountUsd: amountUsd,
       executionPlan: executionPlan.plan,
       reasoning,
       daysUntil,

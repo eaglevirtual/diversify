@@ -30,6 +30,11 @@ import { CURRENCY_BY_CODE } from '@/constants/currency-risk';
 import { LastCycleDrag } from './LastCycleDrag';
 import WalletButton from '@/components/wallet/WalletButton';
 import { DEFAULT_PAYMENT_BANK_SPREAD_BPS, paymentScenarioComparison, type PaymentScenarioComparison } from '@diversifi/shared/src/services/fx-drag/payment-intent';
+import {
+  formatUsdAmount,
+  isValidPaymentAmountUsd,
+  parsePaymentProtectionCapInput,
+} from '@diversifi/shared/src/services/fx-drag/payment-protection';
 import { DEFAULT_OPTIONS } from '@diversifi/shared/src/services/fx-drag/calc';
 import { useBalanceVisibility } from '@/context/app/BalanceVisibilityContext';
 import { MONEY_MASK } from '@/lib/money-format';
@@ -320,7 +325,7 @@ export function PaymentCycleReport({
   const [mode, setMode] = useState<CycleMode>(initialMode);
   const { address: walletAddress, signMessage } = useWalletContext();
   const reducedMotion = useReducedMotion();
-  const { formatMoney } = useBalanceVisibility();
+  const { hidden, formatMoney } = useBalanceVisibility();
   const address = sample ? null : walletAddress;
   const { draft, updateDraft } = usePaymentCycleDraft(defaultLocalCurrency, !sample);
   const {
@@ -339,6 +344,7 @@ export function PaymentCycleReport({
   const [savedCycleId, setSavedCycleId] = useState<string | null>(null);
   const [reportSaved, setReportSaved] = useState(false);
   const [monitoringEnabled, setMonitoringEnabled] = useState(false);
+  const [maxProtectionInput, setMaxProtectionInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -358,6 +364,9 @@ export function PaymentCycleReport({
   const cycleRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const targetCurrency = 'USD';
   const previousAddress = useRef(address);
+  // Consent copy must show the exact cap the user typed, including cents;
+  // the privacy switch still masks it like any other money figure.
+  const formatProtectionMoney = (value: number) => hidden ? MONEY_MASK : formatUsdAmount(value);
 
   useEffect(() => {
     if (previousAddress.current === address) return;
@@ -366,6 +375,7 @@ export function PaymentCycleReport({
     setSavedCycleId(null);
     setReportSaved(false);
     setMonitoringEnabled(false);
+    setMaxProtectionInput('');
     setSavedReading(false);
     setView('main');
   }, [address, savedReading]);
@@ -375,6 +385,7 @@ export function PaymentCycleReport({
     setReport(null);
     setReportSaved(false);
     setMonitoringEnabled(false);
+    setMaxProtectionInput('');
     setSavedReading(false);
     setError(null);
   };
@@ -412,8 +423,7 @@ export function PaymentCycleReport({
     /^\d{4}-\d{2}-\d{2}$/.test(draft.paymentDate) &&
     Number.isFinite(Date.parse(draft.paymentDate)) &&
     draft.paymentDate >= new Date().toISOString().slice(0, 10) &&
-    Number.isFinite(Number(draft.targetAmountUsd)) &&
-    Number(draft.targetAmountUsd) > 0;
+    isValidPaymentAmountUsd(Number(draft.targetAmountUsd));
 
   useEffect(() => {
     if (report && !editing && view === 'main') reportHeadingRef.current?.focus();
@@ -488,20 +498,32 @@ export function PaymentCycleReport({
   };
 
   const toggleMonitoring = async (enabled: boolean) => {
-    if (!address || !savedCycleId || !reportSaved || cycleConsentSaving) return;
+    if (!address || !savedCycleId || !reportSaved || cycleConsentSaving || !report) return;
+    const parsedCap = parsePaymentProtectionCapInput(maxProtectionInput, report.input.targetAmount);
+    if (enabled && !parsedCap.ok) {
+      setError('Maximum protection must be a positive whole-cent amount no more than the payment amount');
+      return;
+    }
+    const maxProtectionAmountUsd = parsedCap.ok ? parsedCap.value : report.input.targetAmount;
+    const effectiveProtectionAmountUsd = maxProtectionAmountUsd ?? report.input.targetAmount;
     setCycleConsentSaving(true);
     setError(null);
     try {
-      const saved = await updateCycle(savedCycleId, { monitoringEnabled: enabled });
+      const saved = await updateCycle(savedCycleId, {
+        monitoringEnabled: enabled,
+        ...(enabled ? { maxProtectionAmountUsd } : {}),
+      });
       if (addressRef.current !== address || reportRef.current !== report) return;
       if (!saved?.id) throw new Error('Could not update monitoring');
       setMonitoringEnabled(enabled);
-      haptics.tap();
       if (enabled) {
+        setMaxProtectionInput(parsedCap.ok && parsedCap.value != null ? String(parsedCap.value) : '');
         trackFunnelEvent('cycle_monitoring_enabled', {
           currency: draft.localCurrency,
+          cap_coverage: effectiveProtectionAmountUsd < report.input.targetAmount ? 'partial' : 'full',
         });
       }
+      haptics.tap();
     } catch (e) {
       if (addressRef.current === address && reportRef.current === report) setError(e instanceof Error ? e.message : 'Could not update monitoring');
     } finally {
@@ -551,6 +573,14 @@ export function PaymentCycleReport({
   };
 
   const daysUntil = draft.paymentDate ? daysUntilPaymentDate(draft.paymentDate) : null;
+  const parsedProtectionCap = report
+    ? parsePaymentProtectionCapInput(maxProtectionInput, report.input.targetAmount)
+    : { ok: true as const, value: null };
+  const effectiveProtectionCap = report
+    ? parsedProtectionCap.ok
+      ? parsedProtectionCap.value ?? report.input.targetAmount
+      : report.input.targetAmount
+    : null;
 
   const reportContract = report
     ? buildCycleProtectionContract({
@@ -559,6 +589,7 @@ export function PaymentCycleReport({
         paymentDate: report.input.paymentDate,
         daysUntilPayment: daysUntil ?? 0,
         targetAmountUsd: report.input.targetAmount,
+        maxProtectionAmountUsd: effectiveProtectionCap ?? undefined,
         cycleId: reportSaved ? savedCycleId ?? undefined : undefined,
         dragLine: report.narrative.dragLine,
         protectionCostLine: report.narrative.protectionCostLine,
@@ -584,11 +615,15 @@ export function PaymentCycleReport({
   const comparison = report ? paymentScenarioComparison(report.summary) : null;
   const approvalBoundary = cycleAutoExecutionEnabled
     ? 'Existing cycle execution consent is on. Signed wallet permissions still apply.'
-    : 'Review proposals in Exchange. Execution depends on separate, signed wallet permissions.';
+    : 'Cycle proposals remain review-only unless execution consent is on. Signed wallet permissions still apply.';
   const explainReport = () => {
     if (!report) return;
+    const cap = effectiveProtectionCap ?? report.input.targetAmount;
+    const protectionRule = cap < report.input.targetAmount
+      ? `The user-set maximum protection is ${formatUsdAmount(cap)} of this payment; treat that as a proposal ceiling, never as permission to trade.`
+      : 'No lower payment cap is set; the payment amount itself is the proposal ceiling, never permission to trade.';
     onAskGuardian?.(
-      `${sample ? 'This is sample mode. ' : ''}Review the ${savedReading ? 'saved' : 'modeled'} ${report.input.localCurrency} → USD supplier payment of ${report.input.targetAmount} due ${report.input.paymentDate}${reportSaved && savedCycleId ? ` (saved cycle ${savedCycleId})` : ''}. Explain the scenario assumptions and any current proposals separately. Do not treat modeled costs as a quote or permission to trade.`,
+      `${sample ? 'This is sample mode. ' : ''}Review the ${savedReading ? 'saved' : 'modeled'} ${report.input.localCurrency} → USD supplier payment of ${report.input.targetAmount} due ${report.input.paymentDate}${reportSaved && savedCycleId ? ` (saved cycle ${savedCycleId})` : ''}. ${protectionRule} Explain the scenario assumptions and any current proposals separately. Do not treat modeled costs as a quote or permission to trade.`,
     );
   };
   const openSavedPayment = (cycle: PurchaseCycleRecord) => {
@@ -599,6 +634,9 @@ export function PaymentCycleReport({
     setView('main');
     setEditing(false);
     setMonitoringEnabled(cycle.monitoringEnabled);
+    setMaxProtectionInput(cycle.maxProtectionAmountUsd != null && cycle.maxProtectionAmountUsd < cycle.targetAmountUsd
+      ? String(cycle.maxProtectionAmountUsd)
+      : '');
     setSavedReading(true);
     if (!snapshot?.summary) {
       setReport(null);
@@ -712,7 +750,7 @@ export function PaymentCycleReport({
                   Allow Guardian to execute supported cycle protection
                 </p>
                 <p className="text-2xs text-gray-500 dark:text-gray-400 mt-0.5 leading-relaxed">
-                  Separate consent: Guardian may make one verified Celo local-stable → cUSD trade for the full cycle amount, only within your active GUARDIAN limits. Unsupported currencies and insufficient balances stay advisory-only.
+                  Separate consent: Guardian may make one verified Celo local-stable → cUSD trade up to {formatProtectionMoney(effectiveProtectionCap ?? report.input.targetAmount)} for this payment, only within your active GUARDIAN limits. Unsupported currencies and insufficient balances stay advisory-only.
                 </p>
               </div>
             </label>
@@ -782,6 +820,9 @@ export function PaymentCycleReport({
                   >
                     {c.localCurrency} → {c.targetCurrency} {formatMoney(c.targetAmountUsd)} · {c.paymentDate}
                     {c.monitoringEnabled ? ' · Monitoring on' : ''}
+                    {typeof c.maxProtectionAmountUsd === 'number' && c.maxProtectionAmountUsd < c.targetAmountUsd
+                      ? ` · Cap ${formatProtectionMoney(c.maxProtectionAmountUsd)}`
+                      : ''}
                     <button
                       type="button"
                       onClick={() => openSavedPayment(c)}
@@ -881,7 +922,7 @@ export function PaymentCycleReport({
       <>
         <p className="text-xs text-gray-500 dark:text-gray-400">
           {report.input.localCurrency.toUpperCase()} → {targetCurrency}{' '}
-          {formatMoney(report.input.targetAmount)} · {report.input.paymentDate} ·{' '}
+          {formatProtectionMoney(report.input.targetAmount)} · {report.input.paymentDate} ·{' '}
           <button
             type="button"
             onClick={() => setEditing(true)}
@@ -924,7 +965,7 @@ export function PaymentCycleReport({
           </div>
         )}
         {address && reportSaved && savedCycleId && !monitoringEnabled && (
-          <div className="space-y-1">
+          <div className="space-y-2">
             <motion.p
               initial={reducedMotion || savedReading ? false : { opacity: 0, scale: 0.96 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -934,23 +975,39 @@ export function PaymentCycleReport({
             >
               Payment saved · monitoring off
             </motion.p>
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-ink-muted">Maximum protection for this payment (USD)</span>
+              <input
+                inputMode="decimal"
+                value={maxProtectionInput}
+                onChange={(e) => setMaxProtectionInput(e.target.value)}
+                placeholder={String(report.input.targetAmount)}
+                aria-describedby="payment-protection-bound-note"
+                className="w-full min-h-tap rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm"
+              />
+            </label>
+            {!parsedProtectionCap.ok && (
+              <p className="text-2xs text-red-600 dark:text-red-400" role="alert">
+                Enter a positive whole-cent amount up to {formatProtectionMoney(report.input.targetAmount)}.
+              </p>
+            )}
             <button
               type="button"
               onClick={() => toggleMonitoring(true)}
-              disabled={cycleConsentSaving}
+              disabled={cycleConsentSaving || !parsedProtectionCap.ok}
               className="min-h-tap w-full py-2.5 rounded-xl bg-action-fill hover:bg-action-fill-hover disabled:opacity-50 text-white text-sm font-bold transition-colors"
             >
               {cycleConsentSaving ? 'Enabling monitoring…' : 'Let Guardian watch this payment'}
             </button>
-            <p className="text-2xs text-gray-500 dark:text-gray-400 leading-relaxed">
-              Monitoring never grants trade permission. {approvalBoundary}
+            <p id="payment-protection-bound-note" className="text-2xs text-gray-500 dark:text-gray-400 leading-relaxed">
+              Blank uses the full payment amount. Guardian may propose up to {formatProtectionMoney(effectiveProtectionCap ?? report.input.targetAmount)} for this payment. Monitoring never grants trade permission. {approvalBoundary}
             </p>
           </div>
         )}
         {address && reportSaved && savedCycleId && monitoringEnabled && (
           <div className="space-y-2">
           <motion.p initial={false} animate={{ opacity: 1 }} transition={reducedMotion ? { duration: 0 } : reveal} className="text-sm font-semibold text-ink" role="status">
-            Monitoring on ·{' '}
+            Monitoring on · up to {formatProtectionMoney(effectiveProtectionCap ?? report.input.targetAmount)} ·{' '}
             <button
               type="button"
               onClick={() => toggleMonitoring(false)}
@@ -960,7 +1017,7 @@ export function PaymentCycleReport({
               Stop
             </button>
           </motion.p>
-          <p className="text-xs text-ink-muted">{approvalBoundary}</p>
+          <p className="text-xs text-ink-muted">The payment cap is a proposal ceiling, not trade permission. Stop monitoring to change it. {approvalBoundary}</p>
           {onAskGuardian && (
             <button type="button" onClick={explainReport} className="min-h-tap w-full rounded-xl bg-action-fill text-white text-sm font-bold">
               Review with Guardian

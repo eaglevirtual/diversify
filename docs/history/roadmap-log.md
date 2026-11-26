@@ -2822,3 +2822,26 @@ the other three tabs:
   test proves the value tweens from the previous display, never re-zeros.
   `useCountUp` already animated from its current MotionValue — no fix
   needed.
+
+#### Payment-specific protection bounds in supplier-payment cycles (2026-11-26)
+
+The Tangem Build Night rehearsal's useful primitive — rule before proposal —
+shipped into the core payment-cycle object without importing the Tangem demo:
+`packages/shared/src/services/fx-drag/payment-protection.ts` owns the bound;
+`maxProtectionAmountUsd` is optional on `PurchaseCycle` (explicit null clears
+it, so blank means full-payment ceiling rather than a frozen amount); the
+payment-cycle inspector writes it into monitoring consent; recommendation
+contracts explain whether the payment amount or cap binds; monitor re-proposal
+detects changed payment terms; and cycle execution sizes/funds/permission-checks
+only the capped USD notional. Malformed stored bounds fail closed for that
+cycle instead of widening authority. Monitoring analytics carry only coarse
+`cap_coverage` (`partial`/`full`). The same batch converted the Tangem demo to
+strict offline mode by default: no wallet pairing, MCP read, or anonymous
+boundary call unless separately flag-enabled. Full suite green after the slice:
+379 files / 3,524 tests.
+
+Boundary recorded in `docs/plan.md`: the existing Celo cycle auto-execution
+rail still treats local-stable token units as USD units for `amountIn` and
+permission debit accounting. The new cap faithfully bounds the USD notional
+passed into that prototype rail, but real-money auto-execution needs verified
+local-stable FX/Mento-quote conversion first (or fail closed to advisory).

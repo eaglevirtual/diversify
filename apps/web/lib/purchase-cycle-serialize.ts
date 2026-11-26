@@ -50,6 +50,7 @@ export function serializePurchaseCycle(doc: IPurchaseCycle): PurchaseCycleRecord
     targetCurrency: doc.targetCurrency,
     paymentDate: doc.paymentDate.toISOString().slice(0, 10),
     targetAmountUsd: doc.targetAmountUsd,
+    maxProtectionAmountUsd: doc.maxProtectionAmountUsd,
     monitoringEnabled: doc.monitoringEnabled,
     cycleProtectionExecutionStatus: doc.cycleProtectionExecutionStatus,
     cycleProtectionExecutedAt: doc.cycleProtectionExecutedAt?.toISOString(),

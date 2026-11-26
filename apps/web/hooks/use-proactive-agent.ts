@@ -286,22 +286,29 @@ export function useProactiveAgent() {
           const alertId = `cycle:${cycle.id}:${daysUntil}`;
           if (!shouldSendAlert(alertId, 24 * 60 * 60 * 1000)) continue;
 
-          const contract = buildCycleProtectionContract({
-            localCurrency: cycle.localCurrency,
-            targetCurrency: cycle.targetCurrency,
-            paymentDate: cycle.paymentDate,
-            daysUntilPayment: daysUntil,
-            targetAmountUsd: cycle.targetAmountUsd,
-            dragLine: cycle.lastReport?.dragLine,
-            monitoringEnabled: true,
-            // Proactive monitoring loop has the saved PurchaseCycle record
-            // from the API response — pass its id (a string after
-            // serialization) so the drawer focuses the exact cycle in
-            // PaymentCycleReport instead of falling back to a synthetic
-            // `${local}-${target}-${date}` key that does not match any
-            // cycle in the list.
-            cycleId: cycle.id,
-          });
+          let contract: ReturnType<typeof buildCycleProtectionContract>;
+          try {
+            contract = buildCycleProtectionContract({
+              localCurrency: cycle.localCurrency,
+              targetCurrency: cycle.targetCurrency,
+              paymentDate: cycle.paymentDate,
+              daysUntilPayment: daysUntil,
+              targetAmountUsd: cycle.targetAmountUsd,
+              maxProtectionAmountUsd: cycle.maxProtectionAmountUsd,
+              dragLine: cycle.lastReport?.dragLine,
+              monitoringEnabled: true,
+              // Proactive monitoring loop has the saved PurchaseCycle record
+              // from the API response — pass its id (a string after
+              // serialization) so the drawer focuses the exact cycle in
+              // PaymentCycleReport instead of falling back to a synthetic
+              // `${local}-${target}-${date}` key that does not match any
+              // cycle in the list.
+              cycleId: cycle.id,
+            });
+          } catch {
+            // malformed saved cycle — fail closed for this proposal only
+            continue;
+          }
 
           const message = `${contract.whatChanged} ${contract.proposal}`;
 

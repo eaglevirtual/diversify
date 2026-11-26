@@ -313,6 +313,43 @@ rejected on browser writes. The behaviour-based graduation prompt on Home is
 `ConnectedOverview.tsx`) — an earlier strategy doc still says otherwise; that line
 is stale.
 
+**Shipped first slice — payment-specific protection bounds.** The
+invoice-coverage rehearsal validated a product primitive bigger than its event
+wrapper: the user chooses the maximum protection for a payment *before* the
+Guardian proposes anything, and the resulting artifact names the binding
+constraint. That primitive now lives in the existing payment-cycle object, not
+a Tangem-specific page, tab, or parallel invoice flow. Trace:
+`packages/shared/src/services/fx-drag/payment-protection.ts` owns the bound;
+`maxProtectionAmountUsd` is optional persisted state on `PurchaseCycle` (an
+explicit null clears it, so a blank input means the full-payment ceiling rather
+than a fixed stale amount); the payment-cycle inspector writes it into
+monitoring consent; `buildCycleProtectionContract` explains whether the payment
+amount or payment cap binds; and cycle auto-execution sizes, funds, and
+permission-checks only the capped USD notional. Unsupported currencies remain
+advisory-only, monitoring remains separate from trade permission, and no Tangem
+MCP read, pairing, write, or signing path entered the app.
+
+Execution-integrity boundary found while wiring the cap: the existing Celo
+cycle auto-execution rail still treats local-stable token units as if they were
+USD units when sizing `amountIn` and accounting for permission spend. The cap
+correctly bounds the USD notional handed to that prototype rail, but it does
+not make the rail production-correct for KESm/COPm/PHPm/cREAL. Before relying
+on real-money auto-execution, derive input amounts and permission debit from a
+verified local-stable FX/Mento quote, or fail closed to advisory when that
+quote is unavailable.
+
+Remaining measurement before expanding: `cycle_monitoring_enabled` now carries
+coarse `cap_coverage` (`partial`/`full`, never the amount). Read whether users
+lower the cap, whether a lower cap changes monitoring opt-in and proposal
+review, and whether users interpret the cap as per-payment, per-move, or
+per-day. Only then consider multi-move coverage schedules, measured eligible
+balances, or wallet-specific approval adapters. Tangem remains a possible
+approval/execution adapter and separate distribution experiment until its write
+schemas, quote terms, lifecycle states, and revocation model are proven.
+Cycle proposals still open the saved-payment review rather than prefilling an
+Exchange ticket; a manual one-tap path needs a verified local-stable amount/FX
+quote, not a naive USD-cap-as-source-amount handoff.
+
 Remaining: the importer `FinancialStrategy` archetype (config sketch + Shield ring
 morph, no new tabs — the archetype lives inside the existing app until demand
 forces a split) · graduation-funnel measurement — events are wired

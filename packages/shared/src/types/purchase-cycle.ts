@@ -41,6 +41,8 @@ export interface PurchaseCycleRecord {
   /** ISO date YYYY-MM-DD */
   paymentDate: string;
   targetAmountUsd: number;
+  /** Optional per-payment ceiling for Guardian protection. Defaults to targetAmountUsd. */
+  maxProtectionAmountUsd?: number;
   monitoringEnabled: boolean;
   cycleProtectionExecutionStatus?: 'claimed' | 'executed' | 'failed';
   cycleProtectionExecutedAt?: string;
@@ -61,6 +63,7 @@ export interface CreatePurchaseCycleInput {
   targetCurrency?: string;
   paymentDate: string;
   targetAmountUsd: number;
+  maxProtectionAmountUsd?: number | null;
   monitoringEnabled?: boolean;
   lastReport?: CycleReportSnapshot;
 }

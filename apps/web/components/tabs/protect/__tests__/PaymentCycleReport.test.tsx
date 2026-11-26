@@ -225,11 +225,39 @@ describe('PaymentCycleReport — report views', () => {
     expect(mocks.saveCycle).toHaveBeenCalledWith(expect.objectContaining({ monitoringEnabled: false }));
     fireEvent.click(screen.getByRole('button', { name: 'Let Guardian watch this payment' }));
     await screen.findByText(/Monitoring on/);
-    expect(mocks.updateCycle).toHaveBeenCalledWith('saved-1', { monitoringEnabled: true });
+    expect(mocks.updateCycle).toHaveBeenCalledWith('saved-1', { monitoringEnabled: true, maxProtectionAmountUsd: null });
     // Edit restores the form and hides the report until re-run.
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     expect(screen.getByLabelText('Amount (USD)')).toBeInTheDocument();
     expect(screen.queryByTestId('payment-comparison')).not.toBeInTheDocument();
+  });
+
+  it('a lower payment cap is saved before monitoring and shapes the visible boundary', async () => {
+    render(<PaymentCycleReport />);
+    await runReport();
+    fireEvent.click(screen.getByRole('button', { name: 'Save this payment' }));
+    const capInput = await screen.findByLabelText('Maximum protection for this payment (USD)');
+    expect(screen.getByText(/Guardian may propose up to \$10,000/)).toBeInTheDocument();
+    fireEvent.change(capInput, { target: { value: '4000' } });
+    expect(screen.getByText(/Guardian may propose up to \$4,000/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Let Guardian watch this payment' }));
+    await screen.findByText(/Monitoring on · up to \$4,000/);
+    expect(mocks.updateCycle).toHaveBeenCalledWith('saved-1', {
+      monitoringEnabled: true,
+      maxProtectionAmountUsd: 4000,
+    });
+    expect(screen.getByText(/payment cap is a proposal ceiling, not trade permission/i)).toBeInTheDocument();
+  });
+
+  it('rejects a payment cap that would exceed the payment before monitoring can start', async () => {
+    render(<PaymentCycleReport />);
+    await runReport();
+    fireEvent.click(screen.getByRole('button', { name: 'Save this payment' }));
+    const capInput = await screen.findByLabelText('Maximum protection for this payment (USD)');
+    fireEvent.change(capInput, { target: { value: '10001' } });
+    expect(screen.getByRole('button', { name: 'Let Guardian watch this payment' })).toBeDisabled();
+    expect(screen.getByText(/Enter a positive whole-cent amount up to \$10,000/)).toBeInTheDocument();
+    expect(mocks.updateCycle).not.toHaveBeenCalled();
   });
 
   it('sample reports cannot save, monitor, or overwrite the real draft', async () => {
