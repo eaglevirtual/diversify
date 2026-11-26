@@ -77,6 +77,9 @@ vi.mock('@diversifi/shared/src/utils/security', () => ({
 vi.mock('@diversifi/shared/src/types/strategy', () => ({
   deriveLedgerRoutingContextFromVault: vi.fn().mockReturnValue(undefined),
 }));
+vi.mock('@diversifi/shared/src/services/vault/celo-usd-valuation', () => ({
+  buildCeloUsdPerTokenResolver: vi.fn().mockResolvedValue(() => 1),
+}));
 
 vi.mock('@/lib/mongodb', () => ({
   default: vi.fn().mockResolvedValue(undefined),
@@ -252,6 +255,17 @@ describe('Phase 5: cycle-aware Guardian execution integration', () => {
     };
   }
 
+  const KES_PER_USD = 129;
+  const kesBaseUnitsForUsd = (usd: number) =>
+    (BigInt(Math.floor(usd * KES_PER_USD * 1_000_000)) * 1_000_000_000_000n).toString();
+  const kesConversion = {
+    currency: 'KES',
+    localPerUsd: KES_PER_USD,
+    usdPerToken: 1 / KES_PER_USD,
+    rateDate: '2026-07-14',
+    sourceNote: 'test FX rate',
+  };
+
   /**
    * Registers stateful mocks and returns the mutable holder for the
    * PurchaseCycle doc. `findOneAndUpdate` (claim) and `updateOne` (finish)
@@ -269,6 +283,14 @@ describe('Phase 5: cycle-aware Guardian execution integration', () => {
     eligibleChains?: number[];
   }) {
     const state = { cycleDoc: opts.cycleDoc };
+
+    vi.doMock('@diversifi/shared/src/services/fx-drag/local-stable-conversion', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('@diversifi/shared/src/services/fx-drag/local-stable-conversion')>();
+      return {
+        ...actual,
+        getLocalStableConversion: vi.fn().mockResolvedValue(kesConversion),
+      };
+    });
 
     // Use the alias path (`@/models/PurchaseCycle`) to match how
     // `lib/guardian/cycle-execution.ts` imports the model — prevents a real
@@ -329,13 +351,22 @@ describe('Phase 5: cycle-aware Guardian execution integration', () => {
           userAddress: '0xUSER',
           strategy: 'global',
           allocations: opts.vaultAllocations ?? [
-            { token: 'KESm', valueUSD: 6000, chainId: 42220 },
+            { token: 'KESm', amount: kesBaseUnitsForUsd(6000), valueUSD: 6000, chainId: 42220 },
           ],
         }),
       },
     }));
+    const allocations = opts.vaultAllocations ?? [
+      { token: 'KESm', amount: kesBaseUnitsForUsd(6000), valueUSD: 6000, chainId: 42220 },
+    ];
+    const liveAllocations = allocations.map((allocation) => ({
+      amount: kesBaseUnitsForUsd(Number(allocation.valueUSD ?? 0)),
+      ...allocation,
+    }));
     vi.doMock('@/lib/vault/executor', () => ({
-      smartAccountExecutor: {},
+      smartAccountExecutor: {
+        getHoldings: vi.fn().mockResolvedValue(liveAllocations),
+      },
       getActiveProvider: () => (opts.provider === null ? null : { name: 'metamask-delegation' }),
       isAutonomyEligibleChain: (chainId: number) => opts.eligibleChains?.includes(chainId) ?? true,
     }));
@@ -425,6 +456,7 @@ describe('Phase 5: cycle-aware Guardian execution integration', () => {
       action: 'swap',
       tokenIn: 'KESm',
       tokenOut: 'cUSD',
+      amountIn: kesBaseUnitsForUsd(5000),
       estimatedAmountUSD: 5000,
     });
 
@@ -461,7 +493,7 @@ describe('Phase 5: cycle-aware Guardian execution integration', () => {
         status: 'active',
       },
       recommendationQueue: [buildCycleRecommendation()],
-      vaultAllocations: [{ token: 'KESm', valueUSD: 2500, chainId: 42220 }],
+      vaultAllocations: [{ token: 'KESm', amount: kesBaseUnitsForUsd(2500), valueUSD: 2500, chainId: 42220 }],
     });
 
     const mod = await import('@/pages/api/agent/guardian-loop');
@@ -472,6 +504,7 @@ describe('Phase 5: cycle-aware Guardian execution integration', () => {
     expect(recs[0]).toMatchObject({
       tokenIn: 'KESm',
       tokenOut: 'cUSD',
+      amountIn: kesBaseUnitsForUsd(2000),
       estimatedAmountUSD: 2000,
     });
     expect(recs[0].reason).toMatch(/\$2,000 of the \$5,000 payment/);

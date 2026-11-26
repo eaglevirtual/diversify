@@ -41,6 +41,7 @@ import { appendDecisionLog, bumpUserActivity, claimExecutionLock, dequeueRecomme
 import { bumpGlobalActivity, isoWeekKey } from '@/lib/guardian-activity-counter';
 import { VaultService, VaultExecutionUnavailableError, type RebalanceRecommendation } from '@diversifi/shared/src/services/vault/vault.service';
 import { smartAccountExecutor, getActiveProvider, isAutonomyEligibleChain } from '@/lib/vault/executor';
+import { buildCeloUsdPerTokenResolver } from '@diversifi/shared/src/services/vault/celo-usd-valuation';
 import { CELO_TOKEN_ADDRESS_BY_SYMBOL } from '@diversifi/shared/src/config/index';
 import { cogneeMemoryService } from '@diversifi/shared/src/services/cognee-memory-service';
 import { memoryConsolidationService } from '@diversifi/shared/src/services/memory-consolidation-service';
@@ -322,6 +323,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }).lean();
 
     let executionCount = 0;
+    // Permission debit accounting is independently valued server-side. The
+    // resolver fails closed for local stables when no fresh FX rate exists;
+    // it never trusts the recommendation caller's estimate.
+    const usdPerTokenResolver = await buildCeloUsdPerTokenResolver();
 
     for (const perm of activePermissions) {
       if (executionCount >= MAX_EXECUTIONS_PER_LOOP) break;
@@ -430,6 +435,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       // not block later executable items in the queue.
       let recommendation: GuardianRecommendationSnapshot | null = null;
       let advisoryBlocked = 0;
+      // Funding checks for cycle execution use live wallet balances, not the
+      // potentially stale allocation snapshot stored on the Guardian profile.
+      // A balance-read failure becomes an empty set and therefore advisory-only.
+      let liveCycleAllocations: Awaited<ReturnType<typeof smartAccountExecutor.getHoldings>> = [];
+      let liveCycleAllocationsLoaded = false;
       // Phase 5: cycle-aware context for CYCLE_PROTECTION executions. null
       // on the generic rebalance path. Carries everything needed to record a
       // cycle-specific on-chain entry without mutating the queued snapshot.
@@ -466,12 +476,22 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           candidate.action === 'CYCLE_PROTECTION' &&
           candidate.cycleId
         ) {
+          if (!liveCycleAllocationsLoaded) {
+            liveCycleAllocationsLoaded = true;
+            if (cycleVault) {
+              try {
+                liveCycleAllocations = await smartAccountExecutor.getHoldings(cycleVault);
+              } catch {
+                liveCycleAllocations = [];
+              }
+            }
+          }
           const cycleLoad = await loadCycleForExecution(
             userAddress,
             candidate.cycleId,
             {
               chainId: perm.chainId,
-              allocations: cycleVault?.allocations,
+              allocations: liveCycleAllocations,
             },
           );
           if (cycleLoad.kind === 'transient') {
@@ -611,7 +631,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const targetToken = recommendation.targetToken || 'cEUR';
 
       // ─── All checks passed — EXECUTE ─────────────────────────────────
-      const service = new VaultService(vaultStore, smartAccountExecutor);
+      const service = new VaultService(vaultStore, smartAccountExecutor, usdPerTokenResolver);
       // The vault ref was already resolved earlier (for cycle-aware routing).
       // Reuse it for the rebalance execution; only fall back to a fresh fetch
       // if it was never resolved (queue was empty at the top of the loop).
@@ -682,15 +702,16 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       // window if they threw.
       const execStartedAt = Date.now();
       try {
-        // Generic cUSD funding is 18 decimals. Convert the USD notional to wei
+        // Generic cUSD funding is 18 decimals. Convert the USD notional to base units
         // via integer micro-USD math (6 dp) to keep cent precision without
         // float drift at 18 decimals. floor() so we never round UP past the
-        // daily limit. Boundary: local-stable cycle inputs are still priced as
-        // if token units were USD units here; docs/plan.md tracks the required
-        // verified FX/Mento-quote conversion before real-money reliance.
-        const amountInWei = (BigInt(Math.floor(tradeAmountUSD * 1_000_000)) * 1_000_000_000_000n).toString();
-
+        // daily limit. Local-stable cycle executions instead carry an exact
+        // token-denominated input derived from the fresh FX conversion in
+        // deriveCycleExecutionPlan — never a USD-as-local-token substitution.
         const executionPlan = cycleExecution?.executionPlan;
+        const amountInBaseUnits = executionPlan?.amountIn
+          ?? (BigInt(Math.floor(tradeAmountUSD * 1_000_000)) * 1_000_000_000_000n).toString();
+
         const rebalanceRecs: RebalanceRecommendation[] = [{
           action: 'swap',
           urgency: 'high',
@@ -698,7 +719,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           tokenInAddress: executionPlan?.tokenInAddress ?? CELO_TOKEN_ADDRESS_BY_SYMBOL.cUSD,
           tokenOut: executionPlan?.tokenOut ?? targetToken,
           tokenOutAddress: executionPlan?.tokenOutAddress ?? CELO_TOKEN_ADDRESS_BY_SYMBOL[targetToken],
-          amountIn: amountInWei,
+          amountIn: amountInBaseUnits,
           // Phase 5: cycle-aware executions carry their own reasoning copy
           // ("Auto-protected KES→USD cycle: ...") so the proof feed tells a
           // supplier-payment story rather than a generic rebalance story.
@@ -706,6 +727,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
             ? cycleExecution.reasoning
             : (recommendation.oneLiner || `Guardian auto-execute: ${recommendation.reasoning || 'AI-recommended rebalance'}`),
           estimatedAmountUSD: tradeAmountUSD,
+          maxDebitUSD: tradeAmountUSD,
         }];
 
         const result = await service.rebalance(vault._id, rebalanceRecs);

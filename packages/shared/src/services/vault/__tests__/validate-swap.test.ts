@@ -162,6 +162,101 @@ describe('validateSwap allowlist', () => {
   });
 });
 
+
+describe('validateSwap independently valued local-stable debit', () => {
+  const kesAmount = (tokens: number) =>
+    (BigInt(Math.floor(tokens * 1_000_000)) * 1_000_000_000_000n).toString();
+
+  function callWithResolver(
+    permission: VaultPermission,
+    rec: RebalanceRecommendation,
+    usdPerToken: number | null,
+  ): { allowed: boolean; reason?: string } {
+    const svc = Object.create(VaultService.prototype) as any;
+    svc.usdPerTokenResolver = () => usdPerToken;
+    return svc.validateSwap(permission, rec);
+  }
+
+  it('measures KESm debit by the FX rate rather than treating token units as dollars', () => {
+    const result = callWithResolver(
+      basePermission({ allowedTokens: ['cUSD'], dailyLimitUSD: 100, spentTodayUSD: 0 }),
+      swap({
+        tokenIn: 'KESm',
+        tokenInAddress: '0xkesm',
+        tokenOut: 'cUSD',
+        amountIn: kesAmount(12_900), // 12,900 KES at 129 KES/USD = $100
+        estimatedAmountUSD: 10,
+      }),
+      1 / 129,
+    );
+    expect(result.allowed).toBe(true);
+  });
+
+  it('blocks a local-stable debit that exceeds the permission once FX-valued', () => {
+    const result = callWithResolver(
+      basePermission({ allowedTokens: ['cUSD'], dailyLimitUSD: 100, spentTodayUSD: 0 }),
+      swap({
+        tokenIn: 'KESm',
+        tokenInAddress: '0xkesm',
+        tokenOut: 'cUSD',
+        amountIn: kesAmount(13_000), // about $100.78 at 129 KES/USD
+        estimatedAmountUSD: 10,
+      }),
+      1 / 129,
+    );
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toMatch(/daily limit/i);
+  });
+
+  it('blocks when FX revaluation would exceed the caller\'s hard debit bound', () => {
+    const result = callWithResolver(
+      basePermission({ allowedTokens: ['cUSD'], dailyLimitUSD: 200, spendingLimitUSD: 500 }),
+      swap({
+        tokenIn: 'KESm',
+        tokenInAddress: '0xkesm',
+        tokenOut: 'cUSD',
+        amountIn: kesAmount(12_900), // $100.78 if revalued at 128 KES/USD
+        estimatedAmountUSD: 100,
+        maxDebitUSD: 100,
+      }),
+      1 / 128,
+    );
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toMatch(/exceeds the authorized amount/i);
+  });
+
+  it('allows an FX-valued debit at or below the caller\'s hard debit bound', () => {
+    const result = callWithResolver(
+      basePermission({ allowedTokens: ['cUSD'], dailyLimitUSD: 200, spendingLimitUSD: 500 }),
+      swap({
+        tokenIn: 'KESm',
+        tokenInAddress: '0xkesm',
+        tokenOut: 'cUSD',
+        amountIn: kesAmount(12_900),
+        estimatedAmountUSD: 100,
+        maxDebitUSD: 100,
+      }),
+      1 / 129,
+    );
+    expect(result.allowed).toBe(true);
+  });
+
+  it('fails closed when the funding token has no verified USD value', () => {
+    const result = callWithResolver(
+      basePermission({ allowedTokens: ['cUSD'] }),
+      swap({
+        tokenIn: 'KESm',
+        tokenInAddress: '0xkesm',
+        tokenOut: 'cUSD',
+        amountIn: kesAmount(100),
+      }),
+      null,
+    );
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toMatch(/cannot verify the USD value/i);
+  });
+});
+
 describe('usdDebitOfAmountIn', () => {
   it('converts 18-dp cUSD wei to dollars', () => {
     expect(usdDebitOfAmountIn('cUSD', undefined, '10000000000000000000')).toBe(10);

@@ -31,6 +31,9 @@ vi.mock('@diversifi/shared/src/services/vault/vault.service', () => ({
   VaultService: vi.fn().mockImplementation(() => ({ getSummary, rebalance })),
   VaultExecutionUnavailableError: class extends Error {},
 }));
+vi.mock('@diversifi/shared/src/services/vault/celo-usd-valuation', () => ({
+  buildCeloUsdPerTokenResolver: vi.fn().mockResolvedValue(() => 1),
+}));
 
 import handler from '@/pages/api/vault/rebalance';
 import { getGuardianState } from '@/lib/vault/guardian-state';

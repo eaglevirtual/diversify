@@ -10,6 +10,7 @@
  */
 
 import { CELO_TOKEN_ADDRESSES } from '../../config/celo-tokens';
+import { baseUnitsToTokenAmount, canonicalCeloTokenSymbol, type UsdPerTokenResolver } from './celo-usd-valuation';
 
 // Types are defined here rather than importing from MongoDB models
 // to keep the shared package decoupled from the app's DB layer.
@@ -124,6 +125,12 @@ export interface RebalanceRecommendation {
   amountIn: string;
   reason: string;
   estimatedAmountUSD: number;
+  /**
+   * Optional caller-specified authority ceiling for the independently valued
+   * input debit. `estimatedAmountUSD` is only a display/fallback estimate;
+   * this field, when present, is enforced as a hard bound.
+   */
+  maxDebitUSD?: number;
 }
 
 export interface RebalanceResult {
@@ -211,17 +218,21 @@ export function usdDebitOfAmountIn(
   tokenIn: string | undefined,
   tokenInAddress: string | undefined,
   amountIn: string | undefined,
+  usdPerToken?: number | null,
 ): number | null {
-  if (!amountIn) return null;
-  const wei = Number(amountIn);
-  if (!Number.isFinite(wei) || wei <= 0) return null;
-
   const symbol = tokenIn || '';
-  const known = CELO_TOKEN_ADDRESSES[symbol] || CELO_TOKEN_ADDRESSES[symbol.toUpperCase()];
+  const canonical = canonicalCeloTokenSymbol(tokenIn, tokenInAddress);
+  const known = canonical ? CELO_TOKEN_ADDRESSES[canonical] : undefined;
   const decimals =
     known?.decimals ??
     (['USDC', 'USDT'].includes(symbol.toUpperCase()) ? 6 : 18);
-  return wei / 10 ** decimals;
+  const units = baseUnitsToTokenAmount(amountIn, decimals);
+  if (units == null) return null;
+  if (usdPerToken !== undefined) {
+    if (usdPerToken == null || !Number.isFinite(usdPerToken) || usdPerToken <= 0) return null;
+    return units * usdPerToken;
+  }
+  return units;
 }
 
 // ─── Service ────────────────────────────────────────────────────────────
@@ -229,10 +240,36 @@ export function usdDebitOfAmountIn(
 export class VaultService {
   private store: VaultStore;
   private executor: VaultExecutor;
+  private usdPerTokenResolver?: UsdPerTokenResolver;
 
-  constructor(store: VaultStore, executor: VaultExecutor) {
+  constructor(store: VaultStore, executor: VaultExecutor, usdPerTokenResolver?: UsdPerTokenResolver) {
     this.store = store;
     this.executor = executor;
+    this.usdPerTokenResolver = usdPerTokenResolver;
+  }
+
+  /**
+   * Measure the real input debit in USD. When a resolver is configured, an
+   * unpriced token is distinguished from an unparseable amount: unpriced means
+   * fail closed, while a missing amount keeps the legacy estimate fallback
+   * because the executor will reject the malformed swap anyway.
+   */
+  private measuredDebitUSD(
+    permission: VaultPermission,
+    rec: RebalanceRecommendation,
+  ): { debitUSD: number | null; unpriced: boolean } {
+    let usdPerToken: number | null | undefined;
+    if (this.usdPerTokenResolver) {
+      usdPerToken = this.usdPerTokenResolver(rec.tokenIn, rec.tokenInAddress, permission.chainId);
+      if (usdPerToken == null || !Number.isFinite(usdPerToken) || usdPerToken <= 0) {
+        return { debitUSD: null, unpriced: true };
+      }
+    }
+    const measured = usdDebitOfAmountIn(rec.tokenIn, rec.tokenInAddress, rec.amountIn, usdPerToken);
+    return {
+      debitUSD: measured ?? rec.estimatedAmountUSD ?? 0,
+      unpriced: false,
+    };
   }
 
 /**
@@ -315,7 +352,7 @@ export class VaultService {
       // The real debit is the input amount (what leaves the wallet), not the
       // caller's estimate — the cap check and counter use it (see
       // usdDebitOfAmountIn). The estimate remains only as the display fallback.
-      const debitUSD = usdDebitOfAmountIn(rec.tokenIn, rec.tokenInAddress, rec.amountIn)
+      const debitUSD = this.measuredDebitUSD(permission, rec).debitUSD
         ?? rec.estimatedAmountUSD
         ?? 0;
 
@@ -471,9 +508,28 @@ export class VaultService {
     // Cap checks are keyed to the ACTUAL debit (amountIn → USD), not the
     // caller-supplied estimate — an understated estimate must not let the
     // real spend sail past the signed daily/total limits.
-    const debitUSD = usdDebitOfAmountIn(rec.tokenIn, rec.tokenInAddress, rec.amountIn)
-      ?? rec.estimatedAmountUSD
-      ?? 0;
+    const measuredDebit = this.measuredDebitUSD(permission, rec);
+    if (measuredDebit.unpriced) {
+      return {
+        allowed: false,
+        reason: `Cannot verify the USD value of ${rec.tokenIn || 'the funding token'} — failing closed`,
+      };
+    }
+    const debitUSD = measuredDebit.debitUSD ?? 0;
+    if (rec.maxDebitUSD !== undefined) {
+      if (!Number.isFinite(rec.maxDebitUSD) || rec.maxDebitUSD <= 0) {
+        return { allowed: false, reason: 'Invalid maximum debit bound' };
+      }
+      // Floating-point conversion through a fiat rate can differ by a tiny
+      // representation error even when integer token math was floored. Only
+      // tolerate that representation noise; a real rate movement still fails.
+      if (debitUSD - rec.maxDebitUSD > 1e-9) {
+        return {
+          allowed: false,
+          reason: `Valued debit exceeds the authorized amount ($${debitUSD.toFixed(2)} > $${rec.maxDebitUSD.toFixed(2)})`,
+        };
+      }
+    }
     if (permission.spentTodayUSD + debitUSD > permission.dailyLimitUSD) {
       return {
         allowed: false,

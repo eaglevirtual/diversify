@@ -3,6 +3,7 @@ import dbConnect from '../../../lib/mongodb';
 import { vaultStore } from '@/lib/vault/store';
 import { smartAccountExecutor } from '@/lib/vault/executor';
 import { VaultService, type RebalanceRecommendation } from '@diversifi/shared/src/services/vault/vault.service';
+import { buildCeloUsdPerTokenResolver } from '@diversifi/shared/src/services/vault/celo-usd-valuation';
 import { requireWalletAuth } from '@/lib/require-wallet-auth';
 import { CELO_TOKEN_ADDRESS_BY_SYMBOL } from '@diversifi/shared/src/config/celo-tokens';
 import { ChainDetectionService } from '@diversifi/shared/src/services/swap/chain-detection.service';
@@ -259,7 +260,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       return res.status(200).json(payload);
     }
 
-    const result = await service.rebalance(id, resolvedRecommendations as RebalanceRecommendation[]);
+    // Debit valuation is needed only at the execution boundary. Building it
+    // here keeps dry-runs and off-rail handoffs from paying the FX lookup
+    // latency, while real execution still fails closed for unpriced funding.
+    const usdPerTokenResolver = await buildCeloUsdPerTokenResolver();
+    const executionService = new VaultService(vaultStore, smartAccountExecutor, usdPerTokenResolver);
+    const result = await executionService.rebalance(id, resolvedRecommendations as RebalanceRecommendation[]);
 
     // After a successful manual (non-dry-run) execution, mark the permission
     // as firstAutoExecutionConfirmed so the guardian-loop consent gate passes.

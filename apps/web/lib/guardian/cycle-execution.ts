@@ -13,11 +13,16 @@
  */
 
 import { PurchaseCycle } from '@/models/PurchaseCycle';
-import { CELO_TOKEN_ADDRESS_BY_SYMBOL } from '@diversifi/shared/src/config/celo-tokens';
+import { CELO_TOKEN_ADDRESSES, CELO_TOKEN_ADDRESS_BY_SYMBOL } from '@diversifi/shared/src/config/celo-tokens';
 import {
   formatUsdAmount,
   resolvePaymentProtectionBound,
 } from '@diversifi/shared/src/services/fx-drag/payment-protection';
+import {
+  amountInBaseUnitsForUsdCap,
+  getLocalStableConversion,
+  type LocalStableConversion,
+} from '@diversifi/shared/src/services/fx-drag/local-stable-conversion';
 
 /** Maximum days-before-payment the Guardian will auto-execute a cycle. */
 export const CYCLE_AUTO_EXECUTION_WINDOW_DAYS = 14;
@@ -39,6 +44,8 @@ const CYCLE_INPUT_TOKEN_BY_CURRENCY: Record<string, string> = {
 
 export interface CycleVaultAllocation {
   token: string;
+  /** Raw ERC-20 base units held by the user's wallet/vault snapshot. */
+  amount: string;
   valueUSD: number;
   chainId: number;
 }
@@ -47,6 +54,9 @@ export interface CycleExecutionPlan {
   chainId: number;
   /** Capped payment-protection amount in USD notional. */
   amountUsd: number;
+  /** Exact token-denominated input derived from the verified FX conversion. */
+  amountIn: string;
+  conversion: LocalStableConversion;
   tokenIn: string;
   tokenInAddress: string;
   tokenOut: 'cUSD';
@@ -57,6 +67,7 @@ export function deriveCycleExecutionPlan(args: {
   localCurrency: string | null | undefined;
   targetAmountUsd: number;
   maxProtectionAmountUsd?: number | null;
+  conversion?: LocalStableConversion | null;
   permissionChainId: number | null | undefined;
   allocations: CycleVaultAllocation[] | null | undefined;
 }): { kind: 'ready'; plan: CycleExecutionPlan } | { kind: 'unsupported'; reason: string } {
@@ -72,8 +83,16 @@ export function deriveCycleExecutionPlan(args: {
 
   const tokenInAddress = CELO_TOKEN_ADDRESS_BY_SYMBOL[tokenIn];
   const tokenOutAddress = CELO_TOKEN_ADDRESS_BY_SYMBOL.cUSD;
-  if (!tokenInAddress || !tokenOutAddress) {
+  const tokenInMeta = CELO_TOKEN_ADDRESSES[tokenIn];
+  if (!tokenInAddress || !tokenOutAddress || !tokenInMeta) {
     return { kind: 'unsupported', reason: `No verified Celo token addresses for ${tokenIn} → cUSD` };
+  }
+
+  if (!args.conversion || args.conversion.currency !== localCurrency) {
+    return {
+      kind: 'unsupported',
+      reason: `No fresh verifiable ${localCurrency}/USD rate — cycle protection is advisory-only`,
+    };
   }
 
   let protectionAmountUsd: number;
@@ -89,10 +108,25 @@ export function deriveCycleExecutionPlan(args: {
     };
   }
 
+  const amountIn = amountInBaseUnitsForUsdCap({
+    usdCap: protectionAmountUsd,
+    localPerUsd: args.conversion.localPerUsd,
+    decimals: tokenInMeta.decimals,
+  });
+  if (!amountIn) {
+    return { kind: 'unsupported', reason: `Could not convert the capped USD amount into ${tokenIn} without rounding authority upward` };
+  }
+
   const allocation = args.allocations?.find(
     (item) => item.chainId === CELO_MAINNET_CHAIN_ID && item.token.toLowerCase() === tokenIn.toLowerCase(),
   );
-  if (!allocation || allocation.valueUSD < protectionAmountUsd) {
+  let availableBaseUnits: bigint | null = null;
+  try {
+    availableBaseUnits = allocation?.amount ? BigInt(allocation.amount) : null;
+  } catch {
+    availableBaseUnits = null;
+  }
+  if (availableBaseUnits == null || availableBaseUnits < BigInt(amountIn)) {
     return { kind: 'unsupported', reason: `Vault does not hold enough ${tokenIn} for the protected payment amount` };
   }
 
@@ -101,6 +135,8 @@ export function deriveCycleExecutionPlan(args: {
     plan: {
       chainId: CELO_MAINNET_CHAIN_ID,
       amountUsd: protectionAmountUsd,
+      amountIn,
+      conversion: args.conversion,
       tokenIn,
       tokenInAddress,
       tokenOut: 'cUSD',
@@ -189,10 +225,23 @@ export async function loadCycleForExecution(
   const daysUntil = Math.round((end - start) / 86_400_000);
   if (daysUntil < 0 || daysUntil > CYCLE_AUTO_EXECUTION_WINDOW_DAYS) return { kind: 'stale' };
 
+  const targetCurrency = (cycle.targetCurrency || '').toUpperCase().trim();
+  if (targetCurrency !== 'USD') {
+    return {
+      kind: 'unsupported',
+      reason: `${targetCurrency || 'Unknown'}-target cycle protection is advisory-only until a verified non-USD execution rail is available`,
+    };
+  }
+
+  const localCurrency = (cycle.localCurrency || '').toUpperCase().trim();
+  const conversion = CYCLE_INPUT_TOKEN_BY_CURRENCY[localCurrency]
+    ? await getLocalStableConversion({ currency: localCurrency }).catch(() => null)
+    : null;
   const executionPlan = deriveCycleExecutionPlan({
     localCurrency: cycle.localCurrency,
     targetAmountUsd: cycle.targetAmountUsd,
     maxProtectionAmountUsd: cycle.maxProtectionAmountUsd,
+    conversion,
     permissionChainId: vault.chainId,
     allocations: vault.allocations,
   });
@@ -200,7 +249,8 @@ export async function loadCycleForExecution(
   const amountUsd = executionPlan.plan.amountUsd;
   const totalUsd = cycle.targetAmountUsd;
   const partialLine = amountUsd < totalUsd ? ` of the ${formatUsdAmount(totalUsd)} payment` : '';
-  const reasoning = `Auto-protected ${cycle.localCurrency}\u2192USD cycle: ${formatUsdAmount(amountUsd)}${partialLine} due ${paymentIso}, ${daysUntil}d remaining. User opted in to cycle auto-execution within the payment cap.`;
+  const conversionRate = executionPlan.plan.conversion.localPerUsd.toLocaleString('en-US', { maximumFractionDigits: 6 });
+  const reasoning = `Auto-protected ${cycle.localCurrency}\u2192USD cycle: ${formatUsdAmount(amountUsd)}${partialLine} due ${paymentIso}, ${daysUntil}d remaining. Input sized at ${conversionRate} ${localCurrency}/USD from the ${executionPlan.plan.conversion.rateDate} FX snapshot. User opted in to cycle auto-execution within the payment cap.`;
   return {
     kind: 'ready',
     context: {

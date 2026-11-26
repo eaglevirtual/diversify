@@ -329,14 +329,21 @@ permission-checks only the capped USD notional. Unsupported currencies remain
 advisory-only, monitoring remains separate from trade permission, and no Tangem
 MCP read, pairing, write, or signing path entered the app.
 
-Execution-integrity boundary found while wiring the cap: the existing Celo
-cycle auto-execution rail still treats local-stable token units as if they were
-USD units when sizing `amountIn` and accounting for permission spend. The cap
-correctly bounds the USD notional handed to that prototype rail, but it does
-not make the rail production-correct for KESm/COPm/PHPm/cREAL. Before relying
-on real-money auto-execution, derive input amounts and permission debit from a
-verified local-stable FX/Mento quote, or fail closed to advisory when that
-quote is unavailable.
+Execution-integrity follow-up shipped: Celo cycle auto-execution no longer
+treats local-stable token units as USD units. `deriveCycleExecutionPlan` now
+sizes `amountIn` in raw KESm/COPm/PHPm/cREAL base units from a fresh dated FX
+snapshot, floors at token precision instead of widening authority, and checks
+that raw amount against live wallet balances. Missing or stale rates,
+unsupported currencies, non-USD payment targets, and unfunded balances all
+fail closed to advisory. The Guardian loop executes the plan's exact
+token-denominated input, and permission accounting independently revalues that
+input in USD before checking or recording daily/total spend; an unpriced
+funding token cannot execute; the execution record also carries a hard
+`maxDebitUSD` bound so sizing/valuation rate divergence cannot widen the
+authorized amount. Remaining boundary: the FX snapshot is an independent
+authority-sizing/permission-accounting rate, not a guaranteed Mento execution
+quote — route liquidity, oracle market closure, slippage, and circuit breakers
+remain execution-time constraints enforced by the Mento rail.
 
 Remaining measurement before expanding: `cycle_monitoring_enabled` now carries
 coarse `cap_coverage` (`partial`/`full`, never the amount). Read whether users

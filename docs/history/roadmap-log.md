@@ -2840,8 +2840,44 @@ strict offline mode by default: no wallet pairing, MCP read, or anonymous
 boundary call unless separately flag-enabled. Full suite green after the slice:
 379 files / 3,524 tests.
 
-Boundary recorded in `docs/plan.md`: the existing Celo cycle auto-execution
-rail still treats local-stable token units as USD units for `amountIn` and
-permission debit accounting. The new cap faithfully bounds the USD notional
-passed into that prototype rail, but real-money auto-execution needs verified
-local-stable FX/Mento-quote conversion first (or fail closed to advisory).
+Boundary recorded in `docs/plan.md` was fixed in the follow-up execution
+slice below: local-stable token units are no longer treated as USD units for
+`amountIn` or permission debit accounting.
+
+#### Local-stable cycle execution conversion and permission valuation (2026-11-26)
+
+Closed the execution-integrity gap in the payment-cap slice. Cycle execution
+now derives `amountIn` in raw local-stable base units from a fresh dated FX
+snapshot (KES/COP/PHP/BRL → KESm/COPm/PHPm/cREAL), floors conversion at token
+precision so authority is never rounded upward, and compares that exact amount
+with live raw wallet balances rather than stale USD-denominated allocation
+snapshots. Missing/stale FX rates, unsupported currencies, non-USD payment
+targets, malformed balances, and insufficient token funding all fail closed to
+advisory. `guardian-loop` passes the plan's exact token-denominated input into
+the rebalance instead of converting USD directly to 18-decimal wei.
+
+Permission accounting now independently values the actual debit:
+`celo-usd-valuation.ts` canonicalizes Celo token aliases/addresses, treats the
+funding contract address as authoritative on Celo mainnet, keeps the existing
+1:1 convention for USD-pegged stables, resolves local Mento stables through
+the same fresh FX table, and returns unpriced for anything it cannot verify.
+`VaultService` uses that valued input debit for daily/total cap checks, spend
+counters, and transaction records; unpriced funding fails closed. The
+manual `/api/vault/rebalance` path uses the same resolver, so the fix is not
+limited to cron execution. Guardian-loop recommendations additionally carry a
+hard `maxDebitUSD` authority bound: if conversion sizing and permission
+valuation ever diverge, the valued debit cannot exceed the authorized
+trade/cycle amount. Regression coverage includes exact KESm base-unit
+amounts in guardian-loop integration, capped partial protection, conversion
+floor behavior, stale/missing rates, malformed balances, non-USD targets, and
+FX-valued permission denials. The FX table cache also now refreshes in
+long-running server processes and recovers after failed fetches instead of
+pinning either the first snapshot or the first failure forever. Full suite
+after the final debit-bound hardening: 383 files / 3,551 tests.
+
+Remaining boundary: the FX snapshot is an independent authority-sizing and
+permission-accounting rate, not a guaranteed executable Mento quote. Mento
+route availability, market closure, slippage, liquidity, and circuit breakers
+are still execution-time constraints. The manual one-tap Exchange ticket still
+needs quote-aware local-stable prefill before it can be treated as the same
+execution semantics.

@@ -6,13 +6,15 @@
  * current USD table (local-per-USD for 200+ currencies, same source as
  * fx-drag/rates-serverless.ts) and wraps it as a synchronous MidRateFn.
  *
- * Memoised per-process; coalesces concurrent fetches. For serverless, the
- * table is fetched once per cold start and reused.
+ * Memoised per-process for a bounded TTL; coalesces concurrent fetches. For
+ * serverless, the table is usually fetched once per cold start; long-running
+ * server processes refresh it instead of pinning a stale daily snapshot.
  */
 
 import type { MidRateFn, CurrencyCode } from './intent';
 
 const FETCH_TIMEOUT_MS = 8_000;
+const USD_TABLE_CACHE_TTL_MS = 6 * 3_600_000;
 const USD_TABLE_URLS = [
     'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json',
     'https://latest.currency-api.pages.dev/v1/currencies/usd.min.json',
@@ -23,9 +25,16 @@ let _fetchPromise: Promise<Record<string, number> | null> | null = null;
 
 /** ISO date of the cached table (for staleness reporting). */
 let _tableDate: string | null = null;
+let _cachedAtMs = 0;
 
 async function fetchUsdTable(): Promise<Record<string, number> | null> {
-    if (_cachedTable) return _cachedTable;
+    // The table is daily, but this module also runs inside long-lived web
+    // server processes (not only per-request serverless isolates). An
+    // indefinite cache would turn the first successful snapshot into a
+    // permanent stale rate; a rejected first fetch would otherwise memoize
+    // failure forever too. Refresh after a few hours and clear the in-flight
+    // promise so a later tick can recover.
+    if (_cachedTable && Date.now() - _cachedAtMs < USD_TABLE_CACHE_TTL_MS) return _cachedTable;
     if (_fetchPromise) return _fetchPromise;
 
     _fetchPromise = (async () => {
@@ -39,6 +48,7 @@ async function fetchUsdTable(): Promise<Record<string, number> | null> {
                 if (body.usd) {
                     _cachedTable = body.usd;
                     _tableDate = body.date ?? new Date().toISOString().slice(0, 10);
+                    _cachedAtMs = Date.now();
                     return _cachedTable;
                 }
             } catch {
@@ -47,8 +57,13 @@ async function fetchUsdTable(): Promise<Record<string, number> | null> {
                 clearTimeout(timer);
             }
         }
-        return null;
-    })();
+        // Preserve the pre-existing availability behavior for informational
+        // consumers when a refresh fails. Execution-grade consumers separately
+        // reject the provider when its date is stale.
+        return _cachedTable;
+    })().finally(() => {
+        _fetchPromise = null;
+    });
 
     return _fetchPromise;
 }

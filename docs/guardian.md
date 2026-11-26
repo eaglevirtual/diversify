@@ -275,17 +275,25 @@ AND not `failed`). Both cron endpoints record `ok` / `idle` / `degraded` /
 `healthy`, `status`. A cron that died an hour ago shows `freshness: 'stale'`
 even when every AI provider is green.
 
-### 3. Spending caps account the actual debit, not the caller's estimate
+### 3. Spending caps account the independently valued actual debit
 
-`VaultService.validateSwap` and the daily/total spend counters were keyed to
-`rec.estimatedAmountUSD`. An `amountIn` worth $50 paired with a $10 estimate
-sailed past the signed caps. New exported `usdDebitOfAmountIn()` derives the
-real debit from `amountIn` wei at the funding token's decimals (Celo
-stablecoins 18, USDC/USDT 6) and caps + counters + swap-fee math all use it.
-Guardian-loop flows are numerically unchanged (their estimates ARE the exact
-debits — the loop floors to micro-USD then mints `amountIn` from it); any other
-caller of `rebalance()` is now bounded by what actually leaves the wallet. The
-rebalance transaction's `amountUSD` records the real debit.
+`VaultService.validateSwap` and the daily/total spend counters are keyed to
+the actual input debit, never the caller's estimate. `usdDebitOfAmountIn()`
+first converts `amountIn` from the funding token's canonical decimals
+(Celo stables 18, USDC/USDT 6), then `celo-usd-valuation.ts` values that token
+amount in USD. USD-pegged stables keep the app's existing 1:1 permission
+convention; local Mento stables require a fresh dated FX rate; and on Celo
+mainnet a supplied token contract address must match the canonical asset it
+claims to be. Unpriced, mismatched, or stale-rate funding fails closed instead
+of being treated as $1 per token.
+Caps, counters, and the rebalance transaction's `amountUSD` all use that
+valued debit. Guardian-loop executions also carry a hard `maxDebitUSD`
+authority bound, so if sizing and valuation ever read different rates the
+revalued debit cannot exceed the authorized trade/cycle amount. Generic cUSD
+Guardian-loop flows are numerically unchanged under a matching rate (the loop
+floors to micro-USD then mints `amountIn` from it); local-stable cycle
+executions now carry token-denominated inputs derived from the same FX snapshot
+rather than pretending local-currency units are dollars.
 
 ### 4. Heartbeat run record carries data provenance
 

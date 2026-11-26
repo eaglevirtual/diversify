@@ -32,7 +32,23 @@ vi.mock('@diversifi/shared/src/config/celo-tokens', () => ({
     PHPm: '0xPHPM',
     cREAL: '0xCREAL',
   },
+  CELO_TOKEN_ADDRESSES: {
+    cUSD: { address: '0xCUSD', decimals: 18, stablecoin: true },
+    KESm: { address: '0xKESM', decimals: 18, stablecoin: true },
+    COPm: { address: '0xCOPM', decimals: 18, stablecoin: true },
+    PHPm: { address: '0xPHPM', decimals: 18, stablecoin: true },
+    cREAL: { address: '0xCREAL', decimals: 18, stablecoin: true },
+  },
 }));
+
+const mockGetLocalStableConversion = vi.hoisted(() => vi.fn());
+vi.mock('@diversifi/shared/src/services/fx-drag/local-stable-conversion', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@diversifi/shared/src/services/fx-drag/local-stable-conversion')>();
+  return {
+    ...actual,
+    getLocalStableConversion: mockGetLocalStableConversion,
+  };
+});
 
 import { PurchaseCycle } from '@/models/PurchaseCycle';
 import {
@@ -45,6 +61,39 @@ import {
 
 const CELO = 42220;
 const NOW = new Date('2026-07-14T12:00:00Z');
+const LOCAL_PER_USD: Record<string, number> = {
+  KES: 129,
+  COP: 4000,
+  PHP: 58,
+  BRL: 5.4,
+};
+
+function conversionFor(currency: string) {
+  const code = currency.toUpperCase();
+  const localPerUsd = LOCAL_PER_USD[code];
+  if (!localPerUsd) return null;
+  return {
+    currency: code,
+    localPerUsd,
+    usdPerToken: 1 / localPerUsd,
+    rateDate: '2026-07-14',
+    sourceNote: 'test FX rate',
+  };
+}
+const KES_CONVERSION = conversionFor('KES')!;
+
+function baseUnitsForUsd(usd: number, localPerUsd: number): string {
+  return (BigInt(Math.floor(usd * localPerUsd * 1_000_000)) * 1_000_000_000_000n).toString();
+}
+
+function allocationFor(token: string, usdCoverage: number, localPerUsd: number, chainId = CELO) {
+  return {
+    token,
+    amount: baseUnitsForUsd(usdCoverage, localPerUsd),
+    valueUSD: usdCoverage,
+    chainId,
+  };
+}
 
 function daysFromNow(days: number): Date {
   return new Date(NOW.getTime() + days * 86400 * 1000);
@@ -75,8 +124,13 @@ function buildCycleDoc(overrides: Partial<{
 
 const KES_VAULT = {
   chainId: CELO,
-  allocations: [{ token: 'KESm', valueUSD: 6000, chainId: CELO }],
+  allocations: [allocationFor('KESm', 6000, 129)],
 };
+
+beforeEach(() => {
+  mockGetLocalStableConversion.mockReset();
+  mockGetLocalStableConversion.mockImplementation(async ({ currency }: { currency: string }) => conversionFor(currency));
+});
 
 function mockFindOne(doc: object | null) {
   vi.mocked(PurchaseCycle.findOne).mockReturnValue({
@@ -89,6 +143,7 @@ describe('deriveCycleExecutionPlan', () => {
     const result = deriveCycleExecutionPlan({
       localCurrency: 'KES',
       targetAmountUsd: 5000,
+      conversion: KES_CONVERSION,
       permissionChainId: CELO,
       allocations: KES_VAULT.allocations,
     });
@@ -97,6 +152,8 @@ describe('deriveCycleExecutionPlan', () => {
       plan: {
         chainId: CELO,
         amountUsd: 5000,
+        amountIn: baseUnitsForUsd(5000, 129),
+        conversion: KES_CONVERSION,
         tokenIn: 'KESm',
         tokenInAddress: '0xKESM',
         tokenOut: 'cUSD',
@@ -110,8 +167,9 @@ describe('deriveCycleExecutionPlan', () => {
       localCurrency: 'KES',
       targetAmountUsd: 5000,
       maxProtectionAmountUsd: 2000,
+      conversion: KES_CONVERSION,
       permissionChainId: CELO,
-      allocations: [{ token: 'KESm', valueUSD: 2500, chainId: CELO }],
+      allocations: [allocationFor('KESm', 2500, 129)],
     });
     expect(result.kind).toBe('ready');
     if (result.kind === 'ready') expect(result.plan.amountUsd).toBe(2000);
@@ -122,6 +180,7 @@ describe('deriveCycleExecutionPlan', () => {
       localCurrency: 'KES',
       targetAmountUsd: 5000,
       maxProtectionAmountUsd: 5000.01,
+      conversion: KES_CONVERSION,
       permissionChainId: CELO,
       allocations: KES_VAULT.allocations,
     });
@@ -140,8 +199,9 @@ describe('deriveCycleExecutionPlan', () => {
       const result = deriveCycleExecutionPlan({
         localCurrency: currency,
         targetAmountUsd: 100,
+        conversion: conversionFor(currency),
         permissionChainId: CELO,
-        allocations: [{ token: tokenIn, valueUSD: 200, chainId: CELO }],
+        allocations: [allocationFor(tokenIn, 200, LOCAL_PER_USD[currency])],
       });
       expect(result.kind, `${currency} should be executable`).toBe('ready');
       if (result.kind === 'ready') expect(result.plan.tokenIn).toBe(tokenIn);
@@ -152,6 +212,7 @@ describe('deriveCycleExecutionPlan', () => {
     const result = deriveCycleExecutionPlan({
       localCurrency: ' kes ',
       targetAmountUsd: 5000,
+      conversion: KES_CONVERSION,
       permissionChainId: CELO,
       allocations: KES_VAULT.allocations,
     });
@@ -163,6 +224,7 @@ describe('deriveCycleExecutionPlan', () => {
       const result = deriveCycleExecutionPlan({
         localCurrency: 'KES',
         targetAmountUsd: 5000,
+        conversion: KES_CONVERSION,
         permissionChainId: chainId,
         allocations: KES_VAULT.allocations,
       });
@@ -175,6 +237,7 @@ describe('deriveCycleExecutionPlan', () => {
       const result = deriveCycleExecutionPlan({
         localCurrency: currency,
         targetAmountUsd: 5000,
+        conversion: KES_CONVERSION,
         permissionChainId: CELO,
         allocations: KES_VAULT.allocations,
       });
@@ -188,19 +251,49 @@ describe('deriveCycleExecutionPlan', () => {
       [],
       null,
       undefined,
-      [{ token: 'KESm', valueUSD: 4999, chainId: CELO }], // insufficient
-      [{ token: 'KESm', valueUSD: 6000, chainId: 42161 }], // wrong chain
-      [{ token: 'COPm', valueUSD: 6000, chainId: CELO }], // wrong token
+      [allocationFor('KESm', 4999, 129)], // insufficient
+      [allocationFor('KESm', 6000, 129, 42161)], // wrong chain
+      [allocationFor('COPm', 6000, 4000)], // wrong token
     ]) {
       const result = deriveCycleExecutionPlan({
         localCurrency: 'KES',
         targetAmountUsd: 5000,
+        conversion: KES_CONVERSION,
         permissionChainId: CELO,
         allocations,
       });
       expect(result.kind).toBe('unsupported');
     }
   });
+
+  it('is unsupported without a fresh conversion rate instead of treating token units as dollars', () => {
+    const result = deriveCycleExecutionPlan({
+      localCurrency: 'KES',
+      targetAmountUsd: 5000,
+      conversion: null,
+      permissionChainId: CELO,
+      allocations: KES_VAULT.allocations,
+    });
+    expect(result.kind).toBe('unsupported');
+    if (result.kind === 'unsupported') expect(result.reason).toMatch(/No fresh verifiable KES\/USD rate/);
+  });
+
+  it('fails closed when stored allocation amounts are missing or malformed', () => {
+    for (const allocation of [
+      { token: 'KESm', valueUSD: 6000, chainId: CELO, amount: '' },
+      { token: 'KESm', valueUSD: 6000, chainId: CELO, amount: 'not-a-bigint' },
+    ]) {
+      const result = deriveCycleExecutionPlan({
+        localCurrency: 'KES',
+        targetAmountUsd: 5000,
+        conversion: KES_CONVERSION,
+        permissionChainId: CELO,
+        allocations: [allocation],
+      });
+      expect(result.kind).toBe('unsupported');
+    }
+  });
+
 });
 
 describe('loadCycleForExecution validity gate', () => {
@@ -262,6 +355,8 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.context.executionPlan).toEqual({
       chainId: CELO,
       amountUsd: 5000,
+      amountIn: baseUnitsForUsd(5000, 129),
+      conversion: KES_CONVERSION,
       tokenIn: 'KESm',
       tokenInAddress: '0xKESM',
       tokenOut: 'cUSD',
@@ -270,6 +365,8 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.context.daysUntil).toBe(7);
     expect(result.context.reasoning).toMatch(/Auto-protected KES/);
     expect(result.context.reasoning).toMatch(/5,000/);
+    expect(result.context.reasoning).toMatch(/129 KES\/USD/);
+    expect(result.context.reasoning).toMatch(/2026-07-14 FX snapshot/);
   });
 
   it('carries the capped protection amount separately from the full payment amount', async () => {
@@ -283,6 +380,14 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.context.reasoning).toMatch(/\$2,000 of the \$5,000 payment/);
   });
 
+  it('returns kind="unsupported" when no fresh conversion rate is available', async () => {
+    mockGetLocalStableConversion.mockResolvedValueOnce(null);
+    mockFindOne(buildCycleDoc());
+    const result = await loadCycleForExecution('0xUSER', 'cycle1', KES_VAULT, NOW);
+    expect(result.kind).toBe('unsupported');
+    if (result.kind === 'unsupported') expect(result.reason).toMatch(/No fresh verifiable KES\/USD rate/);
+  });
+
   it('returns kind="unsupported" (advisory) when the vault cannot fund the plan', async () => {
     mockFindOne(buildCycleDoc());
     const result = await loadCycleForExecution(
@@ -294,6 +399,15 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.kind).toBe('unsupported');
     if (result.kind !== 'unsupported') return;
     expect(result.reason).toMatch(/does not hold enough KESm/);
+  });
+
+  it('returns kind="unsupported" for a non-USD target instead of buying cUSD and calling it protected', async () => {
+    const doc = buildCycleDoc({ localCurrency: 'KES' });
+    doc.targetCurrency = 'EUR';
+    mockFindOne(doc);
+    const result = await loadCycleForExecution('0xUSER', 'cycle1', KES_VAULT, NOW);
+    expect(result.kind).toBe('unsupported');
+    if (result.kind === 'unsupported') expect(result.reason).toMatch(/EUR-target/);
   });
 
   it('passes access filter userAddress + cycleId to PurchaseCycle.findOne', async () => {
