@@ -2881,3 +2881,50 @@ route availability, market closure, slippage, liquidity, and circuit breakers
 are still execution-time constraints. The manual one-tap Exchange ticket still
 needs quote-aware local-stable prefill before it can be treated as the same
 execution semantics.
+
+#### Quote-aware Mento cycle execution and market-closure classification (2026-11-26)
+
+Acted on the November Mento/Celo research: Mento V3 FPMM markets are live, but
+the local-currency protection routes currently used by DiversiFi (KESm/COPm/
+PHPm/BRLm → USDm) still resolve through legacy Virtual/BiPoolManager pools.
+Those pools are useful exit liquidity during the V2 deprecation/CDP migration,
+not evidence that a static fiat conversion is executable. `mento-sdk.service`
+now exposes `sizeMentoInputForOutputCap`: resolve the live route, require
+`isRouteTradable`, quote the fiat-derived input ceiling, and reduce input when
+the capped USDm output target is reachable inside that ceiling. Because SDK
+v3.4.0 exposes `getAmountOut` but no `getAmountIn`, the service uses the
+oracle-linear estimate only as a starting point and verifies candidate input
+with bounded live quote calls; verification, never the estimate, decides the
+final amount. If the pool quote is worse than the independent fiat-reference
+authority rate, the input ceiling remains binding and evidence records partial
+expected coverage. The final input never exceeds the user/payment authority
+ceiling.
+
+Execution blockers are classified into stable categories (`market-closed`,
+`trading-paused`, `route-missing`, `quote-unavailable`) and fail closed to
+advisory rather than falling back to stale FX arithmetic. The documented
+MarketHoursBreaker schedule is implemented as UX/evidence metadata with a
+minute-resolution reopening scan, including composed holiday/weekend closures;
+it is never used as an execution oracle. Cycle reasoning now carries route
+evidence — hops, pool type, pool address, cached route cost when available,
+the FX snapshot date, and whether target output or input authority sized the
+trade.
+
+Regression coverage includes target-output sizing, input-authority binding on
+worse pool quotes, integer-rounding verification/backoff, paused routes,
+market closure, missing/unavailable quote classification, weekend and
+holiday-eve reopening composition, route evidence in cycle reasoning, and the
+existing guardian-loop/cycle-monitor integration path. Read-only live Celo
+verification sized a 10 KESm authority ceiling against a 0.01 USDm target
+through the one-hop Virtual pool at
+`0xa337a498e4e061F4029FCb3b9F4E3D535E885dc5`, returning exact target output
+with `sizingConstraint: target-output` and cached route cost 1%. The broader
+`pnpm check-swap-routes` rehearsal also met all expectations; unrelated
+serverless-proxy 1inch URL warnings remain pre-existing CLI noise. Full suite
+after the slice: 383 files / 3,564 tests.
+
+Remaining work is documented in `docs/plan.md`: market-status UX before
+payment urgency, canonical USDm/EURm/BRLm naming behind compatibility aliases,
+currency → asset → route abstraction for a multi-issuer Celo liquidity
+landscape, and governance monitoring before treating legacy local FX pools as
+long-term minting or deep-liquidity infrastructure.

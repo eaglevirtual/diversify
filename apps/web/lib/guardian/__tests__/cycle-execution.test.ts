@@ -50,6 +50,16 @@ vi.mock('@diversifi/shared/src/services/fx-drag/local-stable-conversion', async 
   };
 });
 
+
+const mockSizeMentoInputForOutputCap = vi.hoisted(() => vi.fn());
+vi.mock('@diversifi/shared/src/services/swap/mento-sdk.service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@diversifi/shared/src/services/swap/mento-sdk.service')>();
+  return {
+    ...actual,
+    sizeMentoInputForOutputCap: mockSizeMentoInputForOutputCap,
+  };
+});
+
 import { PurchaseCycle } from '@/models/PurchaseCycle';
 import {
   CYCLE_AUTO_EXECUTION_WINDOW_DAYS,
@@ -84,6 +94,10 @@ const KES_CONVERSION = conversionFor('KES')!;
 
 function baseUnitsForUsd(usd: number, localPerUsd: number): string {
   return (BigInt(Math.floor(usd * localPerUsd * 1_000_000)) * 1_000_000_000_000n).toString();
+}
+
+function usdBaseUnits(usd: number): bigint {
+  return BigInt(Math.floor(usd * 1_000_000)) * 1_000_000_000_000n;
 }
 
 function allocationFor(token: string, usdCoverage: number, localPerUsd: number, chainId = CELO) {
@@ -127,9 +141,38 @@ const KES_VAULT = {
   allocations: [allocationFor('KESm', 6000, 129)],
 };
 
+function quoteSizingResult(args: {
+  maxAmountIn: bigint;
+  targetAmountOut: bigint;
+  amountIn?: bigint;
+  expectedAmountOut?: bigint;
+  expectedAmountOutAtMaxInput?: bigint;
+  sizingConstraint?: 'target-output' | 'input-authority';
+}) {
+  const targetOutputReachable = args.sizingConstraint !== 'input-authority';
+  return {
+    amountIn: args.amountIn ?? args.maxAmountIn / 2n,
+    maxAmountIn: args.maxAmountIn,
+    targetAmountOut: args.targetAmountOut,
+    expectedAmountOut: args.expectedAmountOut ?? args.targetAmountOut,
+    expectedAmountOutAtMaxInput: args.expectedAmountOutAtMaxInput ?? args.targetAmountOut + 1n,
+    targetOutputReachable,
+    sizingConstraint: args.sizingConstraint ?? 'target-output',
+    hops: 1,
+    poolTypes: ['Virtual'],
+    poolAddresses: ['0xVIRTUALPOOL'],
+    costPercent: 0.3,
+  };
+}
+
 beforeEach(() => {
   mockGetLocalStableConversion.mockReset();
   mockGetLocalStableConversion.mockImplementation(async ({ currency }: { currency: string }) => conversionFor(currency));
+  mockSizeMentoInputForOutputCap.mockReset();
+  mockSizeMentoInputForOutputCap.mockImplementation(async (args: {
+    maxAmountIn: bigint;
+    targetAmountOut: bigint;
+  }) => quoteSizingResult(args));
 });
 
 function mockFindOne(doc: object | null) {
@@ -352,21 +395,44 @@ describe('loadCycleForExecution validity gate', () => {
       targetAmountUsd: 5000,
     });
     expect(result.context.targetToken).toBe('cUSD');
-    expect(result.context.executionPlan).toEqual({
+    const authorityInput = BigInt(baseUnitsForUsd(5000, 129));
+    const targetOut = usdBaseUnits(5000);
+    expect(result.context.executionPlan).toMatchObject({
       chainId: CELO,
       amountUsd: 5000,
-      amountIn: baseUnitsForUsd(5000, 129),
+      amountIn: (authorityInput / 2n).toString(),
       conversion: KES_CONVERSION,
       tokenIn: 'KESm',
       tokenInAddress: '0xKESM',
       tokenOut: 'cUSD',
       tokenOutAddress: '0xCUSD',
     });
+    expect(result.context.executionPlan.executionQuote).toEqual({
+      amountIn: (authorityInput / 2n).toString(),
+      maxAmountIn: authorityInput.toString(),
+      targetAmountOut: targetOut.toString(),
+      expectedAmountOut: targetOut.toString(),
+      expectedAmountOutAtMaxInput: (targetOut + 1n).toString(),
+      targetOutputReachable: true,
+      sizingConstraint: 'target-output',
+      hops: 1,
+      poolTypes: ['Virtual'],
+      poolAddresses: ['0xVIRTUALPOOL'],
+      costPercent: 0.3,
+    });
+    expect(mockSizeMentoInputForOutputCap).toHaveBeenCalledWith({
+      chainId: CELO,
+      tokenIn: '0xKESM',
+      tokenOut: '0xCUSD',
+      maxAmountIn: authorityInput,
+      targetAmountOut: targetOut,
+    });
     expect(result.context.daysUntil).toBe(7);
     expect(result.context.reasoning).toMatch(/Auto-protected KES/);
     expect(result.context.reasoning).toMatch(/5,000/);
     expect(result.context.reasoning).toMatch(/129 KES\/USD/);
     expect(result.context.reasoning).toMatch(/2026-07-14 FX snapshot/);
+    expect(result.context.reasoning).toMatch(/Route evidence: 1 hop via Virtual pool 0xVIRTUALPOOL, cached route cost 0\.3%/);
   });
 
   it('carries the capped protection amount separately from the full payment amount', async () => {
@@ -378,6 +444,52 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.context.protectionAmountUsd).toBe(2000);
     expect(result.context.executionPlan.amountUsd).toBe(2000);
     expect(result.context.reasoning).toMatch(/\$2,000 of the \$5,000 payment/);
+  });
+
+  it('keeps the authority ceiling as input when the live pool quote is worse than the fiat reference', async () => {
+    mockSizeMentoInputForOutputCap.mockImplementationOnce(async (args: {
+      maxAmountIn: bigint;
+      targetAmountOut: bigint;
+    }) => quoteSizingResult({
+      ...args,
+      amountIn: args.maxAmountIn,
+      expectedAmountOut: args.targetAmountOut / 2n,
+      expectedAmountOutAtMaxInput: args.targetAmountOut / 2n,
+      sizingConstraint: 'input-authority',
+    }));
+    mockFindOne(buildCycleDoc());
+    const result = await loadCycleForExecution('0xUSER', 'cycle1', KES_VAULT, NOW);
+    expect(result.kind).toBe('ready');
+    if (result.kind !== 'ready') return;
+    const authorityInput = baseUnitsForUsd(5000, 129);
+    expect(result.context.executionPlan.amountIn).toBe(authorityInput);
+    expect(result.context.executionPlan.executionQuote?.sizingConstraint).toBe('input-authority');
+    expect(result.context.reasoning).toMatch(/payment cap binds/);
+    expect(result.context.reasoning).toMatch(/expected output is about \$2,500/);
+  });
+
+  it('fails closed to advisory when the live Mento quote says the FX market is closed', async () => {
+    mockSizeMentoInputForOutputCap.mockRejectedValueOnce(
+      new Error('Mento FX market is closed — quotes resume when FX markets reopen.'),
+    );
+    mockFindOne(buildCycleDoc());
+    const result = await loadCycleForExecution('0xUSER', 'cycle1', KES_VAULT, NOW);
+    expect(result.kind).toBe('unsupported');
+    if (result.kind !== 'unsupported') return;
+    expect(result.reason).toMatch(/Mento FX market is closed/);
+    expect(result.reason).toMatch(/advisory-only/);
+  });
+
+  it('fails closed to advisory when the route is paused rather than executing stale authority sizing', async () => {
+    mockSizeMentoInputForOutputCap.mockRejectedValueOnce(
+      new Error('Mento trading is currently paused for 0xKESM/0xCUSD'),
+    );
+    mockFindOne(buildCycleDoc());
+    const result = await loadCycleForExecution('0xUSER', 'cycle1', KES_VAULT, NOW);
+    expect(result.kind).toBe('unsupported');
+    if (result.kind !== 'unsupported') return;
+    expect(result.reason).toMatch(/paused for this route/);
+    expect(result.reason).toMatch(/advisory-only/);
   });
 
   it('returns kind="unsupported" when no fresh conversion rate is available', async () => {

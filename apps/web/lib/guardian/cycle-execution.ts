@@ -23,6 +23,12 @@ import {
   getLocalStableConversion,
   type LocalStableConversion,
 } from '@diversifi/shared/src/services/fx-drag/local-stable-conversion';
+import {
+  classifyMentoExecutionError,
+  describeMentoExecutionBlocker,
+  getMentoFxMarketHoursStatus,
+  sizeMentoInputForOutputCap,
+} from '@diversifi/shared/src/services/swap/mento-sdk.service';
 
 /** Maximum days-before-payment the Guardian will auto-execute a cycle. */
 export const CYCLE_AUTO_EXECUTION_WINDOW_DAYS = 14;
@@ -50,17 +56,38 @@ export interface CycleVaultAllocation {
   chainId: number;
 }
 
+export interface CycleMentoExecutionQuote {
+  /** Final quote-sized input, always <= maxAmountIn. */
+  amountIn: string;
+  /** Independent authority ceiling derived from payment cap × verified fiat rate. */
+  maxAmountIn: string;
+  /** Protected USDm output ceiling in base units. */
+  targetAmountOut: string;
+  /** Live quoted output for amountIn. */
+  expectedAmountOut: string;
+  /** Live quoted output if the full authority ceiling were spent. */
+  expectedAmountOutAtMaxInput: string;
+  targetOutputReachable: boolean;
+  sizingConstraint: 'target-output' | 'input-authority';
+  hops: number;
+  poolTypes: string[];
+  poolAddresses: string[];
+  costPercent: number | null;
+}
+
 export interface CycleExecutionPlan {
   chainId: number;
   /** Capped payment-protection amount in USD notional. */
   amountUsd: number;
-  /** Exact token-denominated input derived from the verified FX conversion. */
+  /** Exact token-denominated input. Before quote sizing this is the fiat-derived authority ceiling; after `loadCycleForExecution` succeeds it is the live-quote-sized input. */
   amountIn: string;
   conversion: LocalStableConversion;
   tokenIn: string;
   tokenInAddress: string;
   tokenOut: 'cUSD';
   tokenOutAddress: string;
+  /** Live Mento route/quote evidence. Present only after the async execution boundary validates tradability. */
+  executionQuote?: CycleMentoExecutionQuote;
 }
 
 export function deriveCycleExecutionPlan(args: {
@@ -165,6 +192,88 @@ export interface CycleExecutionContext {
   daysUntil: number;
 }
 
+/** Floor a USD amount into base units of an 18/6/… decimal USD-pegged token. */
+function usdToTokenBaseUnitsFloor(amountUsd: number, decimals: number): bigint | null {
+  if (!Number.isFinite(amountUsd) || amountUsd <= 0 || !Number.isSafeInteger(decimals) || decimals < 0 || decimals > 30) return null;
+  const microUsd = BigInt(Math.floor(amountUsd * 1_000_000));
+  if (microUsd <= 0n) return null;
+  if (decimals >= 6) return microUsd * 10n ** BigInt(decimals - 6);
+  return microUsd / 10n ** BigInt(6 - decimals);
+}
+
+function baseUnitsToDisplayAmount(raw: string, decimals: number): string {
+  try {
+    const amount = BigInt(raw);
+    const base = 10n ** BigInt(decimals);
+    const whole = Number(amount / base);
+    const fraction = Number(amount % base) / Number(base);
+    return (whole + fraction).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  } catch {
+    return '0';
+  }
+}
+
+function serializeExecutionQuote(quote: Awaited<ReturnType<typeof sizeMentoInputForOutputCap>>): CycleMentoExecutionQuote {
+  return {
+    amountIn: quote.amountIn.toString(),
+    maxAmountIn: quote.maxAmountIn.toString(),
+    targetAmountOut: quote.targetAmountOut.toString(),
+    expectedAmountOut: quote.expectedAmountOut.toString(),
+    expectedAmountOutAtMaxInput: quote.expectedAmountOutAtMaxInput.toString(),
+    targetOutputReachable: quote.targetOutputReachable,
+    sizingConstraint: quote.sizingConstraint,
+    hops: quote.hops,
+    poolTypes: quote.poolTypes,
+    poolAddresses: quote.poolAddresses,
+    costPercent: quote.costPercent,
+  };
+}
+
+/**
+ * Revalidate the fiat-sized authority ceiling against the live Mento route.
+ * The output target is the capped payment amount, so a better pool rate reduces
+ * the input instead of silently over-protecting; a worse pool rate leaves the
+ * independent authority ceiling binding and records partial expected coverage.
+ */
+async function applyLiveMentoQuoteSizing(
+  plan: CycleExecutionPlan,
+  now: Date,
+): Promise<{ kind: 'ready'; plan: CycleExecutionPlan } | { kind: 'unsupported'; reason: string }> {
+  const tokenOutMeta = CELO_TOKEN_ADDRESSES[plan.tokenOut];
+  const targetAmountOut = usdToTokenBaseUnitsFloor(plan.amountUsd, tokenOutMeta?.decimals ?? 18);
+  if (!targetAmountOut) {
+    return { kind: 'unsupported', reason: 'Could not convert the protected USD amount into a positive target output without rounding authority upward' };
+  }
+
+  try {
+    const quote = await sizeMentoInputForOutputCap({
+      chainId: plan.chainId,
+      tokenIn: plan.tokenInAddress,
+      tokenOut: plan.tokenOutAddress,
+      maxAmountIn: BigInt(plan.amountIn),
+      targetAmountOut,
+    });
+    return {
+      kind: 'ready',
+      plan: {
+        ...plan,
+        amountIn: quote.amountIn.toString(),
+        executionQuote: serializeExecutionQuote(quote),
+      },
+    };
+  } catch (error) {
+    const blocker = classifyMentoExecutionError(error);
+    const schedule = getMentoFxMarketHoursStatus(now);
+    const reopening = blocker === 'market-closed' && schedule.reopensAt
+      ? ` Scheduled reopening: ${schedule.reopensAt}.`
+      : '';
+    return {
+      kind: 'unsupported',
+      reason: `${describeMentoExecutionBlocker(blocker)} — cycle protection is advisory-only.${reopening}`,
+    };
+  }
+}
+
 /**
  * Discriminated union returned by `loadCycleForExecution`. The Guardian loop
  * uses `kind` to decide whether to:
@@ -246,11 +355,24 @@ export async function loadCycleForExecution(
     allocations: vault.allocations,
   });
   if (executionPlan.kind === 'unsupported') return executionPlan;
-  const amountUsd = executionPlan.plan.amountUsd;
+  const quoteSized = await applyLiveMentoQuoteSizing(executionPlan.plan, now);
+  if (quoteSized.kind === 'unsupported') return quoteSized;
+  const sizedPlan = quoteSized.plan;
+  const amountUsd = sizedPlan.amountUsd;
   const totalUsd = cycle.targetAmountUsd;
   const partialLine = amountUsd < totalUsd ? ` of the ${formatUsdAmount(totalUsd)} payment` : '';
-  const conversionRate = executionPlan.plan.conversion.localPerUsd.toLocaleString('en-US', { maximumFractionDigits: 6 });
-  const reasoning = `Auto-protected ${cycle.localCurrency}\u2192USD cycle: ${formatUsdAmount(amountUsd)}${partialLine} due ${paymentIso}, ${daysUntil}d remaining. Input sized at ${conversionRate} ${localCurrency}/USD from the ${executionPlan.plan.conversion.rateDate} FX snapshot. User opted in to cycle auto-execution within the payment cap.`;
+  const conversionRate = sizedPlan.conversion.localPerUsd.toLocaleString('en-US', { maximumFractionDigits: 6 });
+  const quote = sizedPlan.executionQuote;
+  const expectedOutput = quote ? baseUnitsToDisplayAmount(quote.expectedAmountOut, CELO_TOKEN_ADDRESSES[sizedPlan.tokenOut]?.decimals ?? 18) : null;
+  const quoteLine = quote
+    ? quote.sizingConstraint === 'target-output'
+      ? ` Live Mento ${quote.poolTypes.join('+')} quote sizes the input so expected USDm output stays within the protected amount.`
+      : ` Live Mento ${quote.poolTypes.join('+')} quote is worse than the authority rate, so the payment cap binds; expected output is about $${expectedOutput} of the ${formatUsdAmount(amountUsd)} target.`
+    : '';
+  const routeEvidenceLine = quote
+    ? ` Route evidence: ${quote.hops} hop${quote.hops === 1 ? '' : 's'} via ${quote.poolTypes.map((type, index) => `${type} pool ${quote.poolAddresses[index]}`).join(' → ')}${quote.costPercent == null ? '' : `, cached route cost ${quote.costPercent}%`}.`
+    : '';
+  const reasoning = `Auto-protected ${cycle.localCurrency}\u2192USD cycle: ${formatUsdAmount(amountUsd)}${partialLine} due ${paymentIso}, ${daysUntil}d remaining. Input sized at ${conversionRate} ${localCurrency}/USD from the ${sizedPlan.conversion.rateDate} FX snapshot and bounded by the live Mento quote.${quoteLine}${routeEvidenceLine} User opted in to cycle auto-execution within the payment cap.`;
   return {
     kind: 'ready',
     context: {
@@ -262,9 +384,9 @@ export async function loadCycleForExecution(
         targetAmountUsd: totalUsd,
         paymentDateIso: paymentIso,
       },
-      targetToken: executionPlan.plan.tokenOut,
+      targetToken: sizedPlan.tokenOut,
       protectionAmountUsd: amountUsd,
-      executionPlan: executionPlan.plan,
+      executionPlan: sizedPlan,
       reasoning,
       daysUntil,
     },

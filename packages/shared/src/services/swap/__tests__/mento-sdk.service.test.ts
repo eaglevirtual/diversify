@@ -8,6 +8,9 @@ import {
     getMentoRouterAddress,
     isMentoMarketClosedError,
     MENTO_MARKET_CLOSED_MESSAGE,
+    sizeMentoInputForOutputCap,
+    classifyMentoExecutionError,
+    getMentoFxMarketHoursStatus,
 } from '../mento-sdk.service';
 import { getTokenAddresses } from '../../../config';
 
@@ -29,6 +32,10 @@ const state = vi.hoisted(() => ({
     tradable: true,
     quoteError: null as string | null,
     buildError: null as string | null,
+    quoteRateNumerator: 1n,
+    quoteRateDenominator: 1n,
+    quoteImplementation: null as null | ((amountIn: bigint) => bigint),
+    quoteCalls: [] as bigint[],
 }));
 
 vi.mock('@mento-protocol/mento-sdk', async (importOriginal) => {
@@ -41,13 +48,19 @@ vi.mock('@mento-protocol/mento-sdk', async (importOriginal) => {
     const swapService = new actual.SwapService(
         null as never, 42220, null as never, null as never,
     );
-    const fakeRoute = { id: 'route-1', tokens: [], path: [{}] };
+    const fakeRoute = {
+        id: 'route-1',
+        tokens: [],
+        path: [{ poolType: 'Virtual', poolAddr: '0x00000000000000000000000000000000000000aa' }],
+    };
     const fakeMento = {
         routes: { findRoute: vi.fn(async () => fakeRoute) },
         quotes: {
-            getAmountOut: vi.fn(async () => {
+            getAmountOut: vi.fn(async (_in: string, _out: string, amountIn: bigint) => {
                 if (state.quoteError) throw new Error(state.quoteError);
-                return 1_000n;
+                state.quoteCalls.push(amountIn);
+                if (state.quoteImplementation) return state.quoteImplementation(amountIn);
+                return (amountIn * state.quoteRateNumerator) / state.quoteRateDenominator;
             }),
         },
         trading: { isRouteTradable: vi.fn(async () => state.tradable) },
@@ -91,6 +104,10 @@ beforeEach(() => {
     state.tradable = true;
     state.quoteError = null;
     state.buildError = null;
+    state.quoteRateNumerator = 1n;
+    state.quoteRateDenominator = 1n;
+    state.quoteImplementation = null;
+    state.quoteCalls = [];
 });
 
 describe('getMentoRoutableAddresses / isMentoPair (real SDK cache)', () => {
@@ -120,6 +137,120 @@ describe('getMentoRoutableAddresses / isMentoPair (real SDK cache)', () => {
         expect(isMentoToken(CELO, 'USDm')).toBe(true);
         expect(isMentoToken(CELO, 'KESm')).toBe(true);
         expect(isMentoToken(CELO, 'CELO')).toBe(false);
+    });
+});
+
+describe('sizeMentoInputForOutputCap', () => {
+    it('reduces input when the live quote can reach the target output inside the authority ceiling', async () => {
+        const sized = await sizeMentoInputForOutputCap({
+            chainId: CELO,
+            tokenIn: KESM,
+            tokenOut: USDM,
+            maxAmountIn: 1_000n,
+            targetAmountOut: 400n,
+        });
+        expect(sized.amountIn).toBe(400n);
+        expect(sized.maxAmountIn).toBe(1_000n);
+        expect(sized.expectedAmountOut).toBe(400n);
+        expect(sized.targetOutputReachable).toBe(true);
+        expect(sized.sizingConstraint).toBe('target-output');
+        expect(sized.poolTypes).toEqual(['Virtual']);
+        expect(sized.poolAddresses).toEqual(['0x00000000000000000000000000000000000000aa']);
+    });
+
+    it('keeps the authority ceiling when the live quote cannot reach the target output', async () => {
+        state.quoteRateNumerator = 1n;
+        state.quoteRateDenominator = 2n;
+        const sized = await sizeMentoInputForOutputCap({
+            chainId: CELO,
+            tokenIn: KESM,
+            tokenOut: USDM,
+            maxAmountIn: 1_000n,
+            targetAmountOut: 600n,
+        });
+        expect(sized.amountIn).toBe(1_000n);
+        expect(sized.expectedAmountOut).toBe(500n);
+        expect(sized.expectedAmountOutAtMaxInput).toBe(500n);
+        expect(sized.targetOutputReachable).toBe(false);
+        expect(sized.sizingConstraint).toBe('input-authority');
+    });
+
+    it('verifies the linear estimate and backs off when integer rounding would exceed the target output', async () => {
+        state.quoteImplementation = (amountIn) => amountIn + (amountIn === 400n ? 1n : 0n);
+        const sized = await sizeMentoInputForOutputCap({
+            chainId: CELO,
+            tokenIn: KESM,
+            tokenOut: USDM,
+            maxAmountIn: 1_000n,
+            targetAmountOut: 400n,
+        });
+        expect(sized.amountIn).toBe(399n);
+        expect(sized.expectedAmountOut).toBe(399n);
+        expect(state.quoteCalls).toContain(400n);
+        expect(state.quoteCalls).toContain(399n);
+    });
+
+    it('fails closed when the live quote returns zero output for a positive authority ceiling', async () => {
+        state.quoteImplementation = () => 0n;
+        await expect(sizeMentoInputForOutputCap({
+            chainId: CELO,
+            tokenIn: KESM,
+            tokenOut: USDM,
+            maxAmountIn: 1_000n,
+            targetAmountOut: 400n,
+        })).rejects.toThrow('zero output');
+    });
+
+    it('fails closed when the route is paused before quoting', async () => {
+        state.tradable = false;
+        await expect(sizeMentoInputForOutputCap({
+            chainId: CELO,
+            tokenIn: KESM,
+            tokenOut: USDM,
+            maxAmountIn: 1_000n,
+            targetAmountOut: 400n,
+        })).rejects.toThrow('trading is currently paused');
+        expect(state.quoteCalls).toEqual([]);
+    });
+});
+
+describe('Mento execution blocker + market-hours classification', () => {
+    it('classifies route failures into stable blockers', () => {
+        expect(classifyMentoExecutionError(new Error('Mento FX market is closed — quotes resume when FX markets reopen.'))).toBe('market-closed');
+        expect(classifyMentoExecutionError(new Error('Mento trading is currently paused for x/y'))).toBe('trading-paused');
+        const missing = new Error('No route found for tokens x and y. They may not have a tradable path.');
+        missing.name = 'RouteNotFoundError';
+        expect(classifyMentoExecutionError(missing)).toBe('route-missing');
+        expect(classifyMentoExecutionError(new Error('rpc down'))).toBe('quote-unavailable');
+    });
+
+    it('reports the documented weekend closure and next opening minute', () => {
+        const status = getMentoFxMarketHoursStatus(new Date('2026-11-28T12:34:00Z'));
+        expect(status).toEqual({
+            status: 'closed',
+            reason: 'weekend',
+            reopensAt: '2026-11-29T23:00:00.000Z',
+        });
+    });
+
+    it('is open before the Friday close and closed exactly at 21:00 UTC', () => {
+        expect(getMentoFxMarketHoursStatus(new Date('2026-11-27T20:59:00Z')).status).toBe('open');
+        expect(getMentoFxMarketHoursStatus(new Date('2026-11-27T21:00:00Z')).status).toBe('closed');
+    });
+
+    it('composes holiday closure with the following weekend instead of promising a false reopening', () => {
+        const status = getMentoFxMarketHoursStatus(new Date('2026-12-25T12:00:00Z'));
+        expect(status.status).toBe('closed');
+        expect(status.reason).toBe('holiday');
+        expect(status.reopensAt).toBe('2026-12-27T23:00:00.000Z');
+    });
+
+    it('classifies the documented holiday-eve close without treating it as an execution oracle', () => {
+        expect(getMentoFxMarketHoursStatus(new Date('2026-12-24T21:59:00Z')).status).toBe('open');
+        const status = getMentoFxMarketHoursStatus(new Date('2026-12-24T22:00:00Z'));
+        expect(status.status).toBe('closed');
+        expect(status.reason).toBe('holiday-eve');
+        expect(status.reopensAt).toBe('2026-12-27T23:00:00.000Z');
     });
 });
 

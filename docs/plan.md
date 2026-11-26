@@ -340,10 +340,52 @@ token-denominated input, and permission accounting independently revalues that
 input in USD before checking or recording daily/total spend; an unpriced
 funding token cannot execute; the execution record also carries a hard
 `maxDebitUSD` bound so sizing/valuation rate divergence cannot widen the
-authorized amount. Remaining boundary: the FX snapshot is an independent
-authority-sizing/permission-accounting rate, not a guaranteed Mento execution
-quote — route liquidity, oracle market closure, slippage, and circuit breakers
-remain execution-time constraints enforced by the Mento rail.
+authorized amount.
+
+**Quote-aware Mento execution slice shipped.** November Mento/Celo research
+changed the execution posture: V3 FPMM pools are live, but the local-currency
+rails DiversiFi currently uses (KESm/COPm/PHPm/BRLm → USDm) still resolve
+through legacy Virtual/BiPoolManager pools on Celo. Those rails remain useful
+exit liquidity while Mento's V2 deprecation and CDP migration proceed, but a
+static fiat rate is not an execution rate. Cycle auto-execution therefore now
+revalidates the fiat-sized authority ceiling against the live Mento route
+before execution: the route must exist and pass `isRouteTradable`; a live
+`getAmountOut` quote sizes the input against the capped USDm output target;
+oracle market closure, paused routes, missing routes, and unavailable quotes
+fail closed to advisory. When the live pool can reach the target inside the
+authority ceiling, the input is reduced so quoted output does not exceed the
+protected payment amount; when the pool quote is worse than the fiat-reference
+rate, the independent input authority ceiling remains binding and the artifact
+records partial expected coverage instead of pretending the target is assured.
+Reasoning evidence names hops, pool types, pool addresses, cached route cost,
+the FX snapshot date, and which constraint sized the trade. The documented
+MarketHoursBreaker schedule (Friday 21:00 UTC → Sunday 23:00 UTC, Dec 25/Jan 1,
+and after 22:00 UTC on Dec 24/31) is exposed only as UX/evidence metadata — it
+can explain a scheduled reopening, but never substitutes for the live quote.
+
+Remaining Mento boundary: the sizing quote is a fresh router quote, not a
+guarantee that the later transaction cannot revert if market state changes
+before inclusion. Execution still builds fresh Mento calldata at the swap
+boundary. Legacy local FX pools are transitional infrastructure and may be
+thin or migration-constrained; route type must remain visible in evidence and
+unsupported/closed/paused states must stay advisory rather than falling back
+to stale fiat arithmetic. The manual one-tap Exchange ticket still needs
+quote-aware local-stable prefill before it can be treated as the same
+execution semantics.
+
+**Next Mento/Celo work, in order.** (1) Surface market state in the payment
+cycle and Guardian journal before the payment window becomes urgent — the
+documented market-hours schedule can explain a likely reopening, but live
+route/oracle state remains authoritative. (2) Finish token-name
+canonicalization: USDm/EURm/BRLm are the current Mento brands, while legacy
+cUSD/cEUR/cREAL keys remain compatibility aliases; contract addresses stay
+authoritative. (3) Introduce a currency → asset → route abstraction before
+adding corridors, because Celo's liquidity strategy is now multi-issuer and
+USDT/USDC/Uniswap may matter alongside Mento in some corridors. (4) Monitor
+Celo Governance and AP Reserve Foundation execution of the Mento V2
+deprecation/CDP migration before relying on legacy local FX pools for new
+supply or deeper liquidity. None of these loosen the fail-closed boundary
+above.
 
 Remaining measurement before expanding: `cycle_monitoring_enabled` now carries
 coarse `cap_coverage` (`partial`/`full`, never the amount). Read whether users

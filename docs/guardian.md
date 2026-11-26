@@ -295,7 +295,30 @@ floors to micro-USD then mints `amountIn` from it); local-stable cycle
 executions now carry token-denominated inputs derived from the same FX snapshot
 rather than pretending local-currency units are dollars.
 
-### 4. Heartbeat run record carries data provenance
+### 4. Cycle execution is bounded by a live Mento route quote
+
+The fiat FX snapshot remains an independent authority-sizing and permission-
+accounting input, but it is not treated as executable market reality. Before a
+Celo supplier-payment cycle can execute, `loadCycleForExecution` resolves the
+live Mento route, requires `isRouteTradable`, and re-sizes the fiat-derived
+input ceiling with `sizeMentoInputForOutputCap`. The live quote is checked
+against the capped USDm output target: if the target is reachable inside the
+user's authority, input is reduced rather than over-protecting; if the pool
+quote is worse than the authority-sizing rate, the input ceiling still binds
+and the artifact states partial expected coverage. Missing routes, paused
+routes, unavailable quotes, and Mento oracle market closure all fail closed to
+advisory. The documented MarketHoursBreaker schedule can add a reopening time
+to that advisory, but it is evidence metadata only — never an execution oracle.
+
+The hashed reasoning line carries route evidence (hops, pool type, pool
+address, cached route cost when available), the FX snapshot date, and whether
+the payment cap or target output sized the trade. This does not make a later
+transaction impossible to revert if market state changes before inclusion;
+execution still builds fresh Mento calldata at the swap boundary. It does mean
+the Guardian never silently falls back to stale fiat arithmetic when no live
+executable route exists.
+
+### 5. Heartbeat run record carries data provenance
 
 Companion to the market-fallback honesty fix: the heartbeat's run summary
 records which data sources were live (`defillama` / `coingecko` / `worldBank`)

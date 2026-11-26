@@ -23,6 +23,32 @@ export interface MentoQuote {
     costPercent: number | null;
 }
 
+export interface MentoRouteEvidence {
+    hops: number;
+    poolTypes: string[];
+    poolAddresses: string[];
+    costPercent: number | null;
+}
+
+/**
+ * Quote-sized execution input. `maxAmountIn` is the hard authority ceiling
+ * derived independently (payment cap × verified fiat rate); the returned
+ * `amountIn` never exceeds it. When the live route can reach the target
+ * output inside that ceiling, `sizingConstraint` is `target-output` and the
+ * input is reduced so the quoted output does not exceed the target. When the
+ * pool quote is worse than the authority-sizing rate, `sizingConstraint` is
+ * `input-authority` and the quote evidence records partial expected coverage.
+ */
+export interface MentoSizedExecutionQuote extends MentoRouteEvidence {
+    amountIn: bigint;
+    maxAmountIn: bigint;
+    targetAmountOut: bigint;
+    expectedAmountOut: bigint;
+    expectedAmountOutAtMaxInput: bigint;
+    targetOutputReachable: boolean;
+    sizingConstraint: 'target-output' | 'input-authority';
+}
+
 export interface MentoBuiltSwap {
     approval: MentoCallParams | null;
     swap: MentoCallParams;
@@ -53,6 +79,110 @@ export function isMentoMarketClosedError(
         m.includes('no valid median') ||
         m === MENTO_MARKET_CLOSED_MESSAGE.toLowerCase()
     );
+}
+
+/**
+ * Coarse execution blockers surfaces can render without exposing raw RPC
+ * revert text. `market-closed` is the expected weekend/holiday oracle state;
+ * `trading-paused` means the SDK's route/breaker check rejected the route;
+ * everything else is a quote availability failure and must fail closed.
+ */
+export type MentoExecutionBlocker =
+    | 'market-closed'
+    | 'trading-paused'
+    | 'route-missing'
+    | 'quote-unavailable';
+
+export function classifyMentoExecutionError(error: unknown): MentoExecutionBlocker {
+    const message = error instanceof Error ? error.message : String(error);
+    const lower = message.toLowerCase();
+    const name = error instanceof Error ? error.name : '';
+    if (isMentoMarketClosedError(message)) return 'market-closed';
+    if (lower.includes('trading is currently paused')) return 'trading-paused';
+    if (name === 'RouteNotFoundError' || lower.includes('no route found for tokens')) return 'route-missing';
+    return 'quote-unavailable';
+}
+
+export function describeMentoExecutionBlocker(blocker: MentoExecutionBlocker): string {
+    switch (blocker) {
+        case 'market-closed':
+            return MENTO_MARKET_CLOSED_MESSAGE;
+        case 'trading-paused':
+            return 'Mento trading is paused for this route by its circuit breaker or trading limit';
+        case 'route-missing':
+            return 'No executable Mento route exists for this pair';
+        case 'quote-unavailable':
+            return 'No live executable Mento quote is available';
+    }
+}
+
+export interface MentoFxMarketHoursStatus {
+    status: 'open' | 'closed';
+    reason: 'open' | 'weekend' | 'holiday' | 'holiday-eve';
+    /** ISO timestamp when the documented schedule next opens; only present when closed. */
+    reopensAt?: string;
+}
+
+function utcParts(now: Date): { day: number; month: number; date: number; minutes: number } {
+    return {
+        day: now.getUTCDay(),
+        month: now.getUTCMonth() + 1,
+        date: now.getUTCDate(),
+        minutes: now.getUTCHours() * 60 + now.getUTCMinutes(),
+    };
+}
+
+function mentoFxClosedReasonAt(now: Date): 'weekend' | 'holiday' | 'holiday-eve' | null {
+    const { day, month, date, minutes } = utcParts(now);
+    // Documented MarketHoursBreaker schedule: Friday 21:00 UTC through
+    // Sunday 23:00 UTC; Dec 25/Jan 1; after 22:00 UTC on Dec 24/31.
+    if ((month === 12 && date === 25) || (month === 1 && date === 1)) return 'holiday';
+    if (month === 12 && (date === 24 || date === 31) && minutes >= 22 * 60) return 'holiday-eve';
+    if (day === 5 && minutes >= 21 * 60) return 'weekend';
+    if (day === 6) return 'weekend';
+    if (day === 0 && minutes < 23 * 60) return 'weekend';
+    return null;
+}
+
+/**
+ * Documented FX market-hours schedule. This is UX/evidence metadata, not an
+ * execution oracle: execution must still use the live quote/tradability check
+ * because oracle staleness, breakers, and trading limits can close a route
+ * while the schedule says open. The reopening scan is minute-resolution and
+ * bounded, so it is cheap enough for API use.
+ */
+export function getMentoFxMarketHoursStatus(now: Date = new Date()): MentoFxMarketHoursStatus {
+    const reason = mentoFxClosedReasonAt(now);
+    if (!reason) return { status: 'open', reason: 'open' };
+
+    // Scan forward in 15-minute steps, then binary-search minute resolution
+    // between the closed minute containing `now` and the first sampled open
+    // minute. Walking backwards minute-by-minute would find the start of a
+    // continuous closure (for example holiday-eve flowing into a weekend), not
+    // its reopening boundary.
+    let cursor = new Date(now.getTime());
+    for (let i = 0; i < 10 * 24 * 4; i++) {
+        cursor = new Date(cursor.getTime() + 15 * 60_000);
+        if (!mentoFxClosedReasonAt(cursor)) {
+            const minuteMs = 60_000;
+            let closedMinute = Math.floor(now.getTime() / minuteMs);
+            let openMinute = Math.floor(cursor.getTime() / minuteMs);
+            while (openMinute - closedMinute > 1) {
+                const mid = Math.floor((closedMinute + openMinute) / 2);
+                if (mentoFxClosedReasonAt(new Date(mid * minuteMs))) {
+                    closedMinute = mid;
+                } else {
+                    openMinute = mid;
+                }
+            }
+            return {
+                status: 'closed',
+                reason,
+                reopensAt: new Date(openMinute * minuteMs).toISOString(),
+            };
+        }
+    }
+    return { status: 'closed', reason };
 }
 
 function rethrowMarketClosed(error: unknown): never {
@@ -144,6 +274,108 @@ export async function findMentoRoute(
     return mento.routes.findRoute(tokenInAddr, tokenOutAddr);
 }
 
+function cachedRouteCostPercent(chainId: number, tokenInAddr: string, tokenOutAddr: string, hops: number): number | null {
+    const a = tokenInAddr.toLowerCase();
+    const b = tokenOutAddr.toLowerCase();
+    const cached = getCachedRoutes(chainId).find((r) => {
+        const endpoints = r.tokens.map((t) => t.address.toLowerCase());
+        return endpoints.includes(a) && endpoints.includes(b) && r.path.length === hops;
+    });
+    return cached?.costData?.totalCostPercent ?? null;
+}
+
+function routeEvidence(chainId: number, tokenInAddr: string, tokenOutAddr: string, route: Route): MentoRouteEvidence {
+    return {
+        hops: route.path.length,
+        poolTypes: route.path.map((pool) => pool.poolType),
+        poolAddresses: route.path.map((pool) => pool.poolAddr),
+        costPercent: cachedRouteCostPercent(chainId, tokenInAddr, tokenOutAddr, route.path.length),
+    };
+}
+
+/**
+ * Size an input against a live Mento quote without exceeding either authority
+ * or the target output amount.
+ *
+ * Mento FPMM and legacy Virtual pools are oracle-priced: output is linear in
+ * input for a successful quote, apart from integer rounding. The SDK v3.4.0
+ * exposes getAmountOut but not getAmountIn, so this uses the linear estimate
+ * from the capped-input quote and verifies it with at most a few additional
+ * bounded quote calls. Verification is authoritative; the linear estimate is
+ * only an efficiency optimization.
+ */
+export async function sizeMentoInputForOutputCap(args: {
+    chainId: number;
+    tokenIn: string;
+    tokenOut: string;
+    maxAmountIn: bigint;
+    targetAmountOut: bigint;
+}): Promise<MentoSizedExecutionQuote> {
+    const { chainId, tokenIn, tokenOut, maxAmountIn, targetAmountOut } = args;
+    if (maxAmountIn <= 0n) throw new Error('Cannot size a Mento execution without a positive input authority ceiling');
+    if (targetAmountOut <= 0n) throw new Error('Cannot size a Mento execution without a positive target output');
+
+    const mento = await getMento(chainId);
+    try {
+        const route = await mento.routes.findRoute(tokenIn, tokenOut);
+        const tradable = await mento.trading.isRouteTradable(route);
+        if (!tradable) {
+            throw new Error(`Mento trading is currently paused for ${tokenIn}/${tokenOut}`);
+        }
+
+        const quote = (amountIn: bigint) => mento.quotes.getAmountOut(tokenIn, tokenOut, amountIn, route);
+        const expectedAtMaxInput = await quote(maxAmountIn);
+        if (expectedAtMaxInput <= 0n) {
+            throw new Error('Live Mento quote returned zero output for the positive authority ceiling');
+        }
+
+        let amountIn = maxAmountIn;
+        let expectedAmountOut = expectedAtMaxInput;
+        const targetOutputReachable = expectedAtMaxInput >= targetAmountOut;
+
+        if (targetOutputReachable) {
+            // Initial linear estimate. Integer division is only a starting
+            // point; the loop below verifies the real router quote and backs
+            // off whenever rounding would exceed the target output.
+            let estimate = (targetAmountOut * maxAmountIn) / expectedAtMaxInput;
+            if (estimate < 1n) estimate = 1n;
+            if (estimate > maxAmountIn) estimate = maxAmountIn;
+            let estimatedOut = await quote(estimate);
+
+            for (let i = 0; estimatedOut > targetAmountOut && i < 8; i++) {
+                if (estimate === 1n) break;
+                let next = (estimate * targetAmountOut) / estimatedOut;
+                if (next >= estimate) next = estimate - 1n;
+                if (next < 1n) next = 1n;
+                estimate = next;
+                estimatedOut = await quote(estimate);
+            }
+
+            if (estimatedOut > targetAmountOut) {
+                throw new Error('Could not size the Mento input without exceeding the target output');
+            }
+            if (estimatedOut <= 0n) {
+                throw new Error('Could not size the Mento input to a positive quoted output');
+            }
+            amountIn = estimate;
+            expectedAmountOut = estimatedOut;
+        }
+
+        return {
+            amountIn,
+            maxAmountIn,
+            targetAmountOut,
+            expectedAmountOut,
+            expectedAmountOutAtMaxInput: expectedAtMaxInput,
+            targetOutputReachable,
+            sizingConstraint: targetOutputReachable ? 'target-output' : 'input-authority',
+            ...routeEvidence(chainId, tokenIn, tokenOut, route),
+        };
+    } catch (error) {
+        rethrowMarketClosed(error);
+    }
+}
+
 /**
  * Quote a swap. costPercent comes from the cached route's costData when
  * the matched route carries it (0.3 = 0.3% total route cost).
@@ -164,17 +396,10 @@ export async function quoteMento(
         rethrowMarketClosed(error);
     }
 
-    const a = tokenInAddr.toLowerCase();
-    const b = tokenOutAddr.toLowerCase();
-    const cached = getCachedRoutes(chainId).find((r) => {
-        const endpoints = r.tokens.map((t) => t.address.toLowerCase());
-        return endpoints.includes(a) && endpoints.includes(b) && r.path.length === route.path.length;
-    });
-
     return {
         amountOut,
         hops: route.path.length,
-        costPercent: cached?.costData?.totalCostPercent ?? null,
+        costPercent: cachedRouteCostPercent(chainId, tokenInAddr, tokenOutAddr, route.path.length),
     };
 }
 
