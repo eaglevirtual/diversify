@@ -32,6 +32,7 @@ Exchange pair/ticket/receipt spec, the densest surface in the app.
 | **[`archive/strategy-2026-07.md`](./archive/strategy-2026-07.md)** | SME FX market evidence + competitive gap, with the list of claims in it that were already stale. Dated figures, no re-verification schedule. |
 | **[`archive/monetisation-plan-2026-09.md`](./archive/monetisation-plan-2026-09.md)** | The original monetisation plan (2026-09-29 status); superseded by `plan.md` § 2. |
 | **[`archive/submissions/`](./archive/submissions/)** | Hackathon submission artifacts — project overviews, demo scripts, logbooks. Dated records. |
+| **[`tangem-build-night.md`](./tangem-build-night.md)** | Tangem Build Night (Encode Hub London, 2026-11-26) working doc: a local distribution experiment for existing Tangem holders — rule-before-request invoice coverage; strict offline demo by default, with separately flag-enabled technical escape hatches for an authenticated MCP balance read (sanitized receipt, no amounts) and an anonymous 401 diagnostic; any real-wallet demo beyond the read-only proof is separately gated. Event material; never part of the core set. |
 | **[`internal/`](./internal/)** | Exploratory findings, design drafts, superseded briefs. Reference, not current architecture. |
 
 ## By need
