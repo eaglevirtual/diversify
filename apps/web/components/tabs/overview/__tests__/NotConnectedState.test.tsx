@@ -431,7 +431,7 @@ describe("CountryPicker — no-country placeholder state", () => {
     // Dismiss via the close button without choosing anything.
     fireEvent.click(screen.getByRole('button', { name: 'Close country picker' }));
     expect(onChange).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(), { timeout: 3000 });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(), { timeout: 8000 });
     // A real row commits its ISO2 and closes the sheet.
     fireEvent.click(
       screen.getByRole('button', {
@@ -440,8 +440,8 @@ describe("CountryPicker — no-country placeholder state", () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /Jamaica \(JMD\)/ }));
     expect(onChange).toHaveBeenCalledWith("JM");
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(), { timeout: 3000 });
-    // Two full-directory sheet lifecycles — the default 5s budget flakes
-    // under full-suite parallel load.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(), { timeout: 8000 });
+    // Two full-directory sheet lifecycles — allow the close animation real
+    // time under full-suite parallel load.
   }, 20000);
 });

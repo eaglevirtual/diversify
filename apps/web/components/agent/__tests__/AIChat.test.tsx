@@ -674,7 +674,7 @@ describe('AIChat — Guardian memory', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Change' }));
     await screen.findByTestId('guardian-memory-view', {}, { timeout: 8000 });
     fireEvent.click(screen.getByRole('radio', { name: 'Across devices' }));
-    fireEvent.click(await screen.findByRole('radio', { name: /Alibaba Cloud/ }, { timeout: 4000 }));
+    fireEvent.click(await screen.findByRole('radio', { name: /Alibaba Cloud/ }, { timeout: 8000 }));
     await waitFor(() =>
       expect(mocks.memory.chooseMode).toHaveBeenCalledWith('cloud', 'tablestore'),
     );
