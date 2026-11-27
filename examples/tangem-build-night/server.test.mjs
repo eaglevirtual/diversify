@@ -2,7 +2,15 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { reviewInvoiceCoverage } from '../../packages/shared/src/services/fx-drag/invoice-coverage-rehearsal.mjs';
 import { createDemoServer } from './server.mjs';
-import { readWalletProof } from './mcp-wallet.mjs';
+import {
+  readWalletProof,
+  runWalletRead,
+  resolveClientConfig,
+  preflightClientMetadata,
+  createMilestoneParser,
+  summarizeTools,
+  DEFAULT_CLIENT_METADATA_URL,
+} from './mcp-wallet.mjs';
 
 // --- unit: reviewInvoiceCoverage branches ---
 
@@ -494,4 +502,301 @@ test('POST /tangem-wallet-read: completed request does not abort; disconnect abo
     });
     assert.equal(signals[1].aborted, true);
   });
+});
+
+// --- unit: OAuth client config + CIMD preflight (injected fetch, no net) ---
+
+test('resolveClientConfig: env combinations and the shipped default', () => {
+  assert.deepEqual(resolveClientConfig({ env: {} }), { kind: 'none' });
+  assert.deepEqual(
+    resolveClientConfig({ env: { TANGEM_MCP_CLIENT_ID: 'pub-id' } }),
+    { kind: 'client-id', clientId: 'pub-id' },
+  );
+  assert.deepEqual(
+    resolveClientConfig({ env: { TANGEM_MCP_CLIENT_METADATA_URL: 'https://op.example/cimd.json' } }),
+    { kind: 'metadata-url', metadataUrl: 'https://op.example/cimd.json' },
+  );
+  assert.equal(
+    resolveClientConfig({ env: { TANGEM_MCP_CLIENT_ID: 'a', TANGEM_MCP_CLIENT_METADATA_URL: 'https://x.example/y' } }).kind,
+    'conflict',
+  );
+  assert.equal(
+    resolveClientConfig({ env: { TANGEM_MCP_CLIENT_METADATA_URL: 'http://localhost/x.json' } }).kind,
+    'invalid',
+  );
+  assert.equal(
+    resolveClientConfig({ env: { TANGEM_MCP_CLIENT_METADATA_URL: 'not a url' } }).kind,
+    'invalid',
+  );
+  assert.deepEqual(
+    resolveClientConfig({ env: {}, useDefault: true }),
+    { kind: 'metadata-url', metadataUrl: DEFAULT_CLIENT_METADATA_URL },
+  );
+});
+
+const CIMD_URL = 'https://op.example/.well-known/diversifi-mcp-client.json';
+const goodCimd = {
+  client_id: CIMD_URL,
+  client_name: 'DiversiFi rehearsal',
+  redirect_uris: ['http://localhost:3044/oauth/callback'],
+  grant_types: ['authorization_code'],
+  response_types: ['code'],
+  token_endpoint_auth_method: 'none',
+};
+
+test('preflightClientMetadata: valid document -> configured (well-formed, not accepted)', async () => {
+  const pf = await preflightClientMetadata(CIMD_URL, {
+    fetchImpl: async () => Response.json(goodCimd),
+  });
+  assert.equal(pf.state, 'configured');
+});
+
+test('preflightClientMetadata: 404 and every malformed shape fail deterministically', async () => {
+  assert.equal((await preflightClientMetadata(CIMD_URL, {
+    fetchImpl: async () => new Response('nope', { status: 404 }),
+  })).state, 'not-found');
+  assert.equal((await preflightClientMetadata(CIMD_URL, {
+    fetchImpl: async () => new Response('err', { status: 500 }),
+  })).state, 'invalid');
+  assert.equal((await preflightClientMetadata(CIMD_URL, {
+    fetchImpl: async () => new Response('<html></html>', { headers: { 'content-type': 'text/html' } }),
+  })).state, 'invalid');
+  for (const bad of [
+    { ...goodCimd, client_id: 'https://other.example/x.json' }, // client_id != URL
+    { ...goodCimd, redirect_uris: ['http://localhost:9999/oauth/callback'] },
+    { ...goodCimd, token_endpoint_auth_method: 'client_secret_basic' },
+    { ...goodCimd, client_name: '' },
+  ]) {
+    assert.equal((await preflightClientMetadata(CIMD_URL, {
+      fetchImpl: async () => Response.json(bad),
+    })).state, 'invalid');
+  }
+  assert.equal((await preflightClientMetadata(CIMD_URL, {
+    fetchImpl: async () => { throw new Error('dns'); },
+  })).state, 'unreachable');
+  assert.equal((await preflightClientMetadata('ftp://x/y', {
+    fetchImpl: async () => { throw new Error('never'); },
+  })).state, 'invalid');
+});
+
+test('runWalletRead: config failures happen before any spawn', async () => {
+  const conflict = await runWalletRead({
+    _test: { configEnv: { TANGEM_MCP_CLIENT_ID: 'a', TANGEM_MCP_CLIENT_METADATA_URL: 'https://x.example/y' } },
+  });
+  assert.equal(conflict.state, 'config-failed');
+  assert.equal(conflict.failedAt, 'preflight');
+  assert.equal(conflict.reason, 'conflict');
+
+  const notPublished = await runWalletRead({
+    _test: {
+      configEnv: { TANGEM_MCP_CLIENT_METADATA_URL: CIMD_URL },
+      fetchImpl: async () => new Response('no', { status: 404 }),
+    },
+  });
+  assert.equal(notPublished.state, 'config-failed');
+  assert.equal(notPublished.failedAt, 'preflight');
+  assert.equal(notPublished.reason, 'not-found');
+  assert.equal(notPublished.availableAmountValidated, false);
+});
+
+// --- unit: bridge stderr milestone parser -----------------------------------
+
+test('createMilestoneParser: exact allowlisted lines, pid pinning, chunk splits', () => {
+  const got = [];
+  const p = createMilestoneParser((m) => got.push(m));
+  // marker split across chunks
+  p.write('[1234] Browser opened auto');
+  p.write('matically.\n[1234] something noisy is ignored\n');
+  p.write('[9999] Browser opened automatically.\n'); // foreign pid — ignored
+  p.write('[1234] Auth code received, resolving promise\n');
+  p.write('not a log line at all\n');
+  p.write('[1234] Browser opened automatically. extra suffix\n'); // not exact
+  assert.deepEqual(got, ['browser-opened', 'auth-code-received']);
+});
+
+test('createMilestoneParser: oversized partial line is dropped, never emitted', () => {
+  const got = [];
+  const p = createMilestoneParser((m) => got.push(m));
+  p.write('x'.repeat(5000)); // no newline, over bound — discarded through its newline
+  p.write('[42] Browser opened automatically.\n'); // still the giant line's tail — ignored
+  assert.deepEqual(got, []);
+  p.write('tail ends here\n[42] Browser opened automatically.\n'); // next real line parses
+  assert.deepEqual(got, ['browser-opened']);
+});
+
+// --- unit: sanitized tool catalogue -----------------------------------------
+
+test('summarizeTools: identifier-safe names + primitive shapes only, bounded', () => {
+  const tools = [
+    {
+      name: 'get_balances',
+      description: 'SECRET-DESC',
+      inputSchema: {
+        type: 'object',
+        required: ['walletId'],
+        properties: {
+          walletId: { type: 'string', description: 'SECRET', default: 'SECRET' },
+          tokens: {
+            type: 'array',
+            items: { type: 'object', properties: { symbol: { type: 'string', enum: ['SECRET-ENUM'] } } },
+          },
+          'evil prop";': { type: 'string' },
+        },
+      },
+      outputSchema: { type: 'object', properties: { amount: { type: 'number', const: 'SECRET-CONST' } } },
+    },
+    { name: 'bad";name', inputSchema: { type: 'object' } },
+  ];
+  const c = summarizeTools(tools);
+  assert.equal(c.tools.length, 1);
+  assert.equal(c.truncated, true); // unsafe name dropped
+  const names = c.tools[0].inputs.map((p) => p.path);
+  assert.deepEqual(names, ['walletId', 'tokens', 'tokens.[].symbol']);
+  assert.equal(c.tools[0].inputs[0].required, true);
+  const raw = JSON.stringify(c);
+  for (const leak of ['SECRET', 'evil prop']) assert.ok(!raw.includes(leak));
+});
+
+test('summarizeTools: catalogue truncation is annotated', () => {
+  const many = Array.from({ length: 30 }, (_, i) => ({ name: `tool_${i}`, inputSchema: { type: 'object' } }));
+  const c = summarizeTools(many);
+  assert.equal(c.tools.length, 24);
+  assert.equal(c.truncated, true);
+});
+
+test('readWalletProof: discover mode never calls a tool and carries a catalogue', async () => {
+  const client = fakeClient({ pages: [{ tools: [okTool('get_balances')] }] });
+  const r = await readWalletProof(client, { mode: 'discover' });
+  assert.equal(r.state, 'discovered');
+  assert.equal(client.calls.length, 0, 'discover mode must not call tools');
+  assert.equal(r.availableAmountValidated, false);
+  assert.equal(r.catalogue.tools[0].name, 'get_balances');
+});
+
+test('readWalletProof: read mode never validates an amount, tool answered only', async () => {
+  const client = fakeClient({ pages: [{ tools: [okTool('get_balances')] }] });
+  const r = await readWalletProof(client, { mode: 'read' });
+  assert.equal(r.state, 'read');
+  assert.equal(r.availableAmountValidated, false);
+  const unconfirmed = await readWalletProof(
+    fakeClient({ pages: [{ tools: [okTool('get_balances')] }], callThrows: true }),
+    { mode: 'read' },
+  );
+  assert.equal(unconfirmed.failedAt, 'read');
+});
+
+test('readWalletProof: complete multi-page listing is NOT marked partial', async () => {
+  const client = fakeClient({
+    pages: [
+      { tools: [okTool('a_tool')], nextCursor: 'c2' },
+      { tools: [okTool('b_tool')] }, // no nextCursor -> complete
+    ],
+  });
+  const r = await readWalletProof(client, { mode: 'discover' });
+  assert.equal(r.state, 'discovered');
+  assert.equal(r.toolCount, 2);
+  assert.equal(r.catalogue.truncated, false, 'a complete paged listing is not partial');
+  assert.equal(r.listingPartial, false);
+});
+
+test('readWalletProof: repeated cursor or page-cap exhaustion marks partial', async () => {
+  const cycled = fakeClient({
+    pages: [
+      { tools: [okTool('a_tool')], nextCursor: 'c1' },
+      { tools: [okTool('b_tool')], nextCursor: 'c1' }, // repeats -> partial
+    ],
+  });
+  const r = await readWalletProof(cycled, { mode: 'discover' });
+  assert.equal(r.catalogue.truncated, true);
+  assert.equal(r.listingPartial, true);
+
+  // Page cap: always returns a fresh nextCursor -> hits MAX_TOOL_PAGES
+  let n = 0;
+  const endless = {
+    async listTools() { n += 1; return { tools: [okTool(`t${n}`)], nextCursor: `c${n}` }; },
+    async callTool() { throw new Error('never'); },
+  };
+  const r2 = await readWalletProof(endless, { mode: 'discover' });
+  assert.equal(r2.state, 'discovered');
+  assert.equal(r2.catalogue.truncated, true);
+  assert.equal(r2.listingPartial, true);
+  assert.equal(n <= 8, true, 'page walk is bounded');
+});
+
+test('summarizeTools: unclassifiable shapes become unknown, truncated is flagged', () => {
+  const c = summarizeTools([
+    {
+      name: 'odd_tool',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          union: { type: ['string', 'null'] },
+          ref: { $ref: '#/defs/x' },
+          combo: { allOf: [{ type: 'string' }] },
+        },
+      },
+    },
+    {
+      name: 'ref_tool',
+      inputSchema: { $ref: '#/defs/input' },
+    },
+  ]);
+  const t = c.tools.find((x) => x.name === 'odd_tool');
+  assert.deepEqual(t.inputs.map((p) => p.type), ['unknown', 'unknown', 'unknown']);
+  assert.equal(c.truncated, true);
+  // $ref top-level schema contributes nothing and flags truncation
+  assert.equal(c.tools.find((x) => x.name === 'ref_tool').inputs.length, 0);
+  assert.equal(c.truncated, true);
+});
+
+test('summarizeTools: deep children beyond the cap flag truncation', () => {
+  const deep = { type: 'object', properties: {} };
+  let cur = deep;
+  for (let i = 0; i < 6; i += 1) {
+    cur.properties[`l${i}`] = { type: 'object', properties: {} };
+    cur = cur.properties[`l${i}`];
+  }
+  const c = summarizeTools([{ name: 'deep_tool', inputSchema: deep }]);
+  assert.equal(c.truncated, true, 'remaining children below depth cap must flag truncated');
+});
+
+test('createMilestoneParser: prototype keys and oversize-line spoof are ignored', () => {
+  const got = [];
+  const p = createMilestoneParser((m) => got.push(m));
+  p.write('[7] constructor\n[7] toString\n[7] __proto__\n');
+  // oversized line split across chunks must stay ignored through its newline
+  p.write('[7] ' + 'x'.repeat(3000));
+  p.write('yyy' + '\n[7] Browser opened automatically.\n');
+  // a complete oversized milestone-looking line is ignored too
+  p.write('[7] Browser opened automatically. ' + 'z'.repeat(2000) + '\n');
+  assert.deepEqual(got, ['browser-opened']);
+});
+
+test('resolveClientConfig: CIMD URLs with query or fragment are invalid', () => {
+  for (const bad of [
+    'https://op.example/cimd.json?x=1',
+    'https://op.example/cimd.json#frag',
+    'https://op.example/',
+  ]) {
+    assert.equal(resolveClientConfig({ env: { TANGEM_MCP_CLIENT_METADATA_URL: bad } }).kind, 'invalid', bad);
+  }
+});
+
+test('preflightClientMetadata: media-type token must match exactly', async () => {
+  for (const [type, expected] of [
+    ['application/json', 'configured'],
+    ['application/json; charset=utf-8', 'configured'],
+    ['application/oauth-client-metadata+json', 'configured'],
+    ['application/jsonx', 'invalid'],
+    ['text/json', 'invalid'],
+    ['application/jsonp', 'invalid'],
+    ['', 'invalid'],
+  ]) {
+    const pf = await preflightClientMetadata(CIMD_URL, {
+      fetchImpl: async () => new Response(JSON.stringify(goodCimd), {
+        headers: type ? { 'content-type': type } : {},
+      }),
+    });
+    assert.equal(pf.state, expected, type || '(missing)');
+  }
 });

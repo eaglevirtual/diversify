@@ -13,6 +13,35 @@ asset operations remain in `design-language.md`, while detailed Stellar
 operational IDs stay in `reference.md`. Documentation index rows were
 shortened so archive material is discoverable without becoming roadmap.
 
+### Tangem Build Night: private tool discovery (2026-11-27)
+
+Event material for the Tangem Build Night workshop — details in the
+[working doc](../tangem-build-night.md). Not core roadmap.
+
+- The `examples/tangem-build-night` rehearsal gained an opt-in, local-only
+  OAuth path: `tangem:preflight` (client-identity check, one HTTPS GET max,
+  no pairing) and `tangem:discover` (real pairing → sanitized `tools/list`
+  catalogue, `tools/call` never sent) via the pinned `mcp-remote` bridge +
+  official MCP SDK. The demo page stays offline by default; the in-page
+  private read and the anonymous 401 diagnostic remain behind
+  `TANGEM_LIVE_READ` / `TANGEM_LIVE_CHECK`.
+- **56 focused tests pass**, including two loopback protocol cases that run
+  the real bridge against a fake OAuth issuer + MCP server using a
+  provider-issued *test* client ID — protocol coverage only: not live
+  Tangem evidence, and not proof that a hosted client-metadata document is
+  accepted.
+- One attempted pairing run (26 Nov) verified only that a temporarily
+  published client-metadata document was reachable and the local callback
+  listener opened. The attempt did not confirm receipt of an authorization
+  code, successful sign-in, or tool discovery. No wallet value or quote was established.
+- The default client metadata document remains unpublished: remote
+  preflight on 2026-11-27 01:35 UTC → `GET
+  https://diversifi.persidian.com/.well-known/diversifi-mcp-client.json` →
+  **404**. The asset ships at
+  [`apps/web/public/.well-known/diversifi-mcp-client.json`](../../apps/web/public/.well-known/diversifi-mcp-client.json)
+  pending publication; alternatives are `TANGEM_MCP_CLIENT_ID`
+  (provider-issued) or `TANGEM_MCP_CLIENT_METADATA_URL` (operator-hosted).
+
 ### One metal table, every carrier (2026-11-11)
 
 The medallion shipped as the share artefact's object and immediately

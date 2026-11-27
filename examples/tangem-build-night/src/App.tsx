@@ -21,6 +21,19 @@ export type TangemDemoFeatures = {
   liveCheck?: boolean;
 };
 
+// Recognized milestone ids → plain-English labels. Unknown ids are dropped,
+// never rendered verbatim.
+const MILESTONE_LABELS: Record<string, string> = {
+  preflight: 'metadata checked',
+  'metadata-configured': 'metadata valid',
+  'browser-opened': 'pairing window opened',
+  'browser-manual': 'pairing URL needed manually',
+  'auth-code-received': 'sign-in code returned',
+  connected: 'handshake complete',
+  'tools-listed': 'tools listed',
+  'tool-answered': 'read answered',
+};
+
 const BEATS: { id: Beat; label: string }[] = [
   { id: 'shop', label: '01 / Shop' },
   { id: 'wallet', label: '02 / Wallet' },
@@ -37,7 +50,18 @@ type WalletRead =
   | { state: 'idle' }
   | { state: 'loading' }
   | {
-      state: 'read' | 'discovered' | 'read-unconfirmed' | 'connect-failed' | 'busy' | 'unavailable';
+      state:
+        | 'read'
+        | 'discovered'
+        | 'read-unconfirmed'
+        | 'connect-failed'
+        | 'config-failed'
+        | 'discovery-failed'
+        | 'busy'
+        | 'unavailable';
+      failedAt?: 'preflight' | 'connect' | 'list' | 'read';
+      milestones?: string[];
+      listingPartial?: boolean;
       toolCount?: number;
       toolName?: string;
       candidates?: string[];
@@ -321,8 +345,10 @@ export function InvoiceCoverageApp({
                       )}
                       {wallet.state === 'discovered' && (
                         <p className="text-sm text-ink-muted">
-                          MCP connected · tools listed; no supported balance
-                          read found
+                          MCP connected ·{' '}
+                          {wallet.listingPartial
+                            ? 'tool listing incomplete; no supported balance read in the inspected tools'
+                            : 'tools listed; no supported balance read found'}
                           {wallet.candidates && wallet.candidates.length > 0
                             ? ` (saw: ${wallet.candidates.join(', ')})`
                             : ''}
@@ -345,6 +371,33 @@ export function InvoiceCoverageApp({
                           for this redirect. A provider-issued client ID or a
                           published client-metadata URL may be needed; see the
                           runbook, then try again.
+                          {wallet.milestones && wallet.milestones.length > 0 && (
+                            <span className="mt-1 block text-xs">
+                              Got as far as:{' '}
+                              {wallet.milestones
+                                .map((m) => MILESTONE_LABELS[m])
+                                .filter((l): l is string => typeof l === 'string')
+                                .join(' → ')}
+                              .
+                            </span>
+                          )}
+                        </p>
+                      )}
+                      {wallet.state === 'config-failed' && (
+                        <p className="text-sm text-ink-muted">
+                          Client setup failed before anything connected — the
+                          client-metadata document is not published, not valid,
+                          or the configuration conflicts. Run{' '}
+                          <code>npm run tangem:preflight</code> for the exact
+                          fix, then try again.
+                        </p>
+                      )}
+                      {wallet.state === 'discovery-failed' && (
+                        <p className="text-sm text-ink-muted">
+                          Sign-in and connection completed, but listing tools
+                          failed — the grant may not permit listing, or the
+                          connection dropped. No read was attempted; no
+                          amounts displayed.
                         </p>
                       )}
                       {wallet.state === 'busy' && (

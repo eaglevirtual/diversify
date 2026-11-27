@@ -6,31 +6,38 @@
 > existing Tangem holders, not a roadmap item, partnership play, or fee
 > product.** One narrow question: does a holder find a *rule-before-request*
 > review useful enough to want it next cycle? Everything else is staging.
->
-> **Status: strict offline demo by default; this build never sends a wallet
-> request.** The runnable slice is a self-contained local server
-> (`examples/tangem-build-night/`, pinned local deps only) bound to
-> `127.0.0.1`. Every number is a fixed illustrative constant and every submit
-> ends at **"No transaction requested"**. In the default mode the page makes
-> no Tangem connection at all: no pairing, QR scan, wallet read, boundary
-> check, write, signing request, or balance display. The two network-capable
-> rehearsal surfaces are compiled in but disabled unless explicitly re-enabled
-> for a separate technical rehearsal: `TANGEM_LIVE_READ=1` for
-> `POST /tangem-wallet-read` and `TANGEM_LIVE_CHECK=1` for
-> `GET /tangem-boundary` (see "Optional live escape hatches" below). A real
-> wallet rehearsal or live demo may follow **only after every gate below is
-> met**; if any gate is unmet, stop — there is no fallback path around them.
+
+## Modes at a glance
+
+| Mode | Network | Enabled by | What it can do |
+|---|---|---|---|
+| **Default demo** | none | — | The four-beat story on fixed illustrative numbers; every submit ends at **"No transaction requested"**. No pairing, QR scan, wallet read, boundary check, signing request, or balance display. |
+| **Page flag: boundary diagnostic** | public GET only | `TANGEM_LIVE_CHECK=1` | `GET /tangem-boundary` — anonymous check that Tangem's MCP requires sign-in. A diagnostic, not an MCP connection. |
+| **Page flag: private wallet read** | OAuth pairing + `tools/list` + at most one allowlisted read | `TANGEM_LIVE_READ=1` **and** a configured client identity | `POST /tangem-wallet-read` — opt-in per click, sanitized receipt, no amounts. |
+| **Operator CLI: preflight** | at most one HTTPS GET | none — independent of page flags | `npm run tangem:preflight` — validates the client identity config; no pairing, no spawn. |
+| **Operator CLI: discovery** | OAuth pairing + `tools/list` | explicit Enter in a private terminal — independent of page flags | `npm run tangem:discover` — prints a sanitized tool catalogue; never `tools/call`. |
+
+**Before attempting authenticated discovery:** from `examples/tangem-build-night/` run
+`npm run tangem:preflight && npm run tangem:discover`. A non-zero preflight
+exit means **do not attempt pairing** — the client identity is not ready.
+`configured` via `TANGEM_MCP_CLIENT_ID` means *configured*, not *accepted* —
+only the auth server can confirm. Discovery and the wallet read are not
+wallet signing or transaction requests; a web quote/swap/signature remains
+behind the separate future gates below. Dated evidence for what has and has
+not been verified is in the
+[roadmap log](./history/roadmap-log.md#tangem-build-night-private-tool-discovery-2026-11-27).
 
 ## The scenario (the whole story)
 
 A Tangem holder has one supplier invoice due in USD: **$1,000**. They have
 already earmarked **$650** (illustrative USD valuations) toward it, leaving a
 **$350 gap**, and they have **$200 available to convert** at an assumed pre-fee
-value. Before anything is proposed, the holder sets a **rule**: the maximum
-dollars worth converting this cycle ($0 / $50 / $100 / $250). On submit, the
-page shows the chosen rule *first*, then the capped pre-fee amount the rule
-would allow, the binding reason (which bound bit), the residual gap, and —
-always — **"No transaction requested"**.
+value. The holder picks a **rule** first — the maximum dollars worth
+converting this cycle ($0 / $50 / $100 / $250) — and only then presses
+review. The computation is one line of arithmetic: the proposal is always
+**min(gap, cap, available)** in integer cents, the binding bound is named,
+and the displayed residual gap is hypothetical, before fees. Every submit
+ends at **"No transaction requested"**.
 
 Every element is deliberate:
 
@@ -180,13 +187,24 @@ stdio with the official `@modelcontextprotocol/sdk` Client and:
   that is deleted on teardown; the bridge child is always closed.
 - Pairing prerequisites: Tangem's auth server advertises PKCE S256 and
   `client_id_metadata_document_supported: true` but **no dynamic
-  registration endpoint**. Default pairing may therefore need either a
-  provider-issued public client ID for the
-  `http://localhost:3044/oauth/callback` redirect — run
-  `TANGEM_LIVE_READ=1 TANGEM_MCP_CLIENT_ID=<issued-id> node examples/tangem-build-night/server.mjs`
-  — or a self-published client metadata document hosted at a URL the
-  operator owns, run as
-  `TANGEM_LIVE_READ=1 TANGEM_MCP_CLIENT_METADATA_URL=https://YOUR-OWN-HOST.example/.well-known/diversifi-mcp-client.json node examples/tangem-build-night/server.mjs`.
+  registration endpoint**. The read therefore requires a configured client
+  identity — an explicitly configured env always wins, and with neither env
+  set it defaults to the same stable DiversiFi CIMD that `tangem:preflight`
+  checks (unpublished as of the dated check in the roadmap log →
+  `config-failed` before any spawn; there is no implicit registration-less
+  attempt). Set exactly one:
+
+  ```bash
+  # Provider-issued public client ID (paste the ID, keep the quotes):
+  TANGEM_LIVE_READ=1 TANGEM_MCP_CLIENT_ID="$ISSUED_CLIENT_ID" node examples/tangem-build-night/server.mjs
+
+  # OR a client metadata document hosted at an operator-controlled HTTPS URL:
+  TANGEM_LIVE_READ=1 TANGEM_MCP_CLIENT_METADATA_URL="$CIMD_URL" node examples/tangem-build-night/server.mjs
+  ```
+
+  `$ISSUED_CLIENT_ID` is the public client ID Tangem issued for the
+  `http://localhost:3044/oauth/callback` redirect; `$CIMD_URL` is the exact
+  HTTPS URL of the operator-published document below.
   The hosted document MUST set `client_id` to its own exact URL:
   ```json
   {
@@ -201,9 +219,83 @@ stdio with the official `@modelcontextprotocol/sdk` Client and:
   The two env vars are mutually exclusive — setting both fails before any
   spawn. Never reuse someone else's client ID. If pairing can't complete
   the UI says so honestly — there is no simulated success.
-- On failure: honest statuses only (`connect-failed`, `busy`,
-  `unavailable`) — cancel in the auth window, close it, or retry after
-  arranging a client ID/CIMD. Revoke the session in Tangem afterwards.
+- On failure: honest statuses only (`config-failed`, `connect-failed`,
+  `discovery-failed`, `busy`, `unavailable`) — cancel in the auth window,
+  close it, or retry after arranging a client ID/CIMD. `config-failed` means
+  setup was wrong before anything connected; `discovery-failed` means
+  sign-in and connect succeeded but `tools/list` failed — that does NOT
+  prove the grant was fine (the grant may not permit listing, or the
+  connection dropped); do not re-pair blindly. Failure receipts carry the
+  recognized milestones reached so far, rendered as plain labels. Revoke the
+  session in Tangem afterwards.
+
+### Operator CLIs (private terminal, off projector — not a public API)
+
+Two local commands prepare and inspect the OAuth read path without touching
+the demo page:
+
+```bash
+cd examples/tangem-build-night
+
+# 1. Is the client identity ready? One HTTPS GET at most; no pairing, no spawn.
+npm run tangem:preflight
+
+# 2. Real pairing + tools/list, printing a sanitized catalogue as it goes.
+#    Waits for an explicit Enter before opening the browser window.
+npm run tangem:discover
+```
+
+`tangem:preflight` resolves the client identity the same way the read does:
+`TANGEM_MCP_CLIENT_ID` (provider-issued public ID — reports *configured*,
+which only the auth server can confirm), `TANGEM_MCP_CLIENT_METADATA_URL`
+(an operator-published CIMD — fetched and validated), or, when neither is
+set, the **default DiversiFi CIMD**
+`https://diversifi.persidian.com/.well-known/diversifi-mcp-client.json`.
+A valid document must set `client_id` to its own URL, list
+`http://localhost:3044/oauth/callback` in `redirect_uris`, use
+`token_endpoint_auth_method: "none"`, and carry a `client_name`. Deterministic
+outcomes: `configured` / `not-found` (404) / `invalid` / `unreachable` /
+`conflict` — a failure here stops the read before any child process starts.
+
+**Publishing the default CIMD.** The exact document ships in this repo —
+[`apps/web/public/.well-known/diversifi-mcp-client.json`](../apps/web/public/.well-known/diversifi-mcp-client.json)
+— but it only works once served at
+`https://diversifi.persidian.com/.well-known/diversifi-mcp-client.json`
+(the `client_id` field IS that URL). Local file ≠ deployed remote. Verify
+from the operator machine:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  https://diversifi.persidian.com/.well-known/diversifi-mcp-client.json   # want 200
+curl -sS https://diversifi.persidian.com/.well-known/diversifi-mcp-client.json
+```
+
+Remote preflight on **2026-11-27 01:35 UTC** returned **HTTP 404** — the
+asset exists in the repo but is not yet published; `tangem:preflight`
+reports `not-found` until it is. An operator-owned alternative CIMD under
+`TANGEM_MCP_CLIENT_METADATA_URL` works the same way at whatever HTTPS URL it
+is hosted at.
+
+`tangem:discover` (used privately, before or during setup — never projected)
+prints sanitized milestones only: `browser-opened` (a pairing window opened
+on this machine), `auth-code-received` (a code arrived at the local callback —
+completion still pending), `connected` (the MCP handshake finished), then a
+bounded tool catalogue: identifier-safe names, primitive field types, required
+flags, nested paths — **never** descriptions, defaults, enums, raw responses,
+balances, or addresses, and **never** a `tools/call`. Use it to bind the REAL
+tool schema after an optional live run: the catalogue is a map, not an
+assertion — no field is claimed to be a balance, chain, or spendable amount,
+and `availableAmountValidated` is always `false`. Cancelling with
+Ctrl+C/SIGINT after consent aborts the run: the bridge child, transport, and
+that run's private auth dir are torn down — no uncaught output.
+
+**Attempted run so far (dated 26 Nov 2026):** a trial pairing verified only
+that a temporarily published client-metadata document was reachable and that
+the local callback listener opened — **not** a received auth code, a
+completed sign-in, or any tool call. No live wallet-derived value or quote
+exists anywhere. **First success criterion** for a real discovery: at least
+one real tool name listed with its declared input/output field shapes (as
+declared, not assumed) — anything less is still a rehearsal.
 
 ## Run & test
 
@@ -215,9 +307,27 @@ npm install --prefix examples/tangem-build-night --workspaces=false --no-audit -
 # http://127.0.0.1:3043 (no auto-open)
 node examples/tangem-build-night/server.mjs
 
-# Build + tests (ephemeral port; no server left running)
+# Build + tests (ephemeral ports; no server left running)
 cd examples/tangem-build-night && npm test
 ```
+
+`npm test` covers `server.test.mjs` (offline gates, mocked wallet read /
+boundary fetch, config/preflight/milestone/catalogue units — no external
+requests, nothing spawned) **and** `protocol.test.mjs`, a real protocol
+integration test: the pinned `mcp-remote` bridge + official SDK run —
+**spawned locally, loopback only** — against a deterministic fake OAuth
+issuer + HTTP MCP server on random ports. It verifies the full synthetic
+flow — 401 challenge → protected-resource metadata → AS metadata → PKCE
+S256 authorize → local callback → token exchange → initialize /
+`notifications/initialized` → `tools/list` (never `tools/call`) — plus
+catalogue redaction, complete-vs-partial pagination, and the
+`discovery-failed` distinction, with a PATH shim standing in for
+`open`/`xdg-open` so no real browser or network is involved. The fixture
+exercises the **provider-issued client ID** path
+(`TANGEM_MCP_CLIENT_ID=diversifi-test-client`); it does **not** prove hosted
+CIMD acceptance — that remains unverified until the stable document is
+published and a real pairing succeeds. **These tests are not live Tangem
+evidence.**
 
 The page mounts the **real production components** — `InstrumentShell`,
 `StageBands`, the Guardian mark geometry (`guardian-mark.ts`), motion tokens,
@@ -228,14 +338,18 @@ Tailwind config — compiled locally by esbuild/PostCSS into the example's own
 offline: no runtime Tangem calls exist unless the corresponding escape-hatch
 flag is explicitly set before launch. Deps are pinned in
 `examples/tangem-build-night/package.json` (incl. `@modelcontextprotocol/sdk`
-+ `mcp-remote`) and never touch the root lockfile or `apps/web`. Tests verify
++ `mcp-remote`) and never touch the root lockfile; the only `apps/web` change
+is the static CIMD asset linked above (unpublished). Tests verify
 the offline 404 gates, mock the wallet read and boundary fetch when those
-flags are explicitly enabled — no external requests, no spawning.
+flags are explicitly enabled — no external requests; the only child process
+any test spawns is the loopback bridge in `protocol.test.mjs`.
 
 ## Gates for a later real-wallet rehearsal or live demo
 
-All required before any real operation; if any is unmet, **stop** — this build
-stays the artifact.
+These gates concern **web quotes, swap requests, and signing** — a different
+class of operation from the read-only discovery/read surfaces above. All
+required before any request is ever formed; if any is unmet, **stop** — this
+build stays the artifact.
 
 - A **consented low-value demo wallet**, explicitly volunteered for this
   purpose.
@@ -280,17 +394,28 @@ None of it is exercised by the rehearsal slice — verify before relying on it.
 2026; demos at 20:00. Venue wifi assumed bad — pre-record a capture on a
 hotspot as the fallback, and rehearse the full flow twice before doors.
 
-**Tangem MCP endpoints & auth (as reported in the original brief).**
-Server `https://mcp.tangem.org/mcp` — streamable HTTP, OAuth 2.0 protected
-resource (auth server `https://authentication.tangem.org`, PKCE S256). Pairing
-opens a QR page — scan with Tangem app **v6.8+**, pick one wallet, Connect,
-allow notifications (signing requests arrive as push notifications). Reported
-capabilities: read balances/activity/tokens/addresses; writes are transfer and
-swap **requests** only, each requiring physical card-tap approval in the app;
-no contract calls, no message signing, keys never leave the card. Reported
-subprocess path: `npx -y mcp-remote https://mcp.tangem.org/mcp` with tokens
-cached in `~/.mcp-auth`. **None of this is used or re-verified tonight.**
+**Tangem MCP endpoints & auth — reported vs used.** Reported in the original
+brief (and consistent with the anonymous checks above): server
+`https://mcp.tangem.org/mcp` — streamable HTTP, OAuth 2.0 protected resource
+(auth server `https://authentication.tangem.org`, PKCE S256). Pointers:
+portal `https://mcp.tangem.com/`, protected-resource metadata
+`https://mcp.tangem.org/.well-known/oauth-protected-resource/mcp`, issuer
+metadata `https://authentication.tangem.org/.well-known/oauth-authorization-server`.
+Pairing opens a QR page — scan with Tangem app **v6.8+**, pick one wallet,
+Connect, allow notifications. Reported capabilities: read
+balances/activity/tokens/addresses; writes are transfer and swap **requests**
+only, each requiring physical card-tap approval in the app; no contract
+calls, no message signing, keys never leave the card.
 
-**Schemas discovery.** `tools/list` output was never publicly documented;
-enumerating and dumping exact tool schemas remains step zero for any live
-variant (see gates — quote/fees/minimum/expiry must be present).
+**Used by this build:** the pinned local `mcp-remote` bridge (`package.json`,
+never `npx -y`) with a fresh per-run `mkdtemp` auth dir — the shared
+`~/.mcp-auth` cache is deliberately NOT used, the temp dir is deleted on
+teardown, raw bridge output is drained and discarded, and nothing auto-retries
+after failure. Reported capabilities above are *brief-reported*, not
+re-verified; the only schema evidence this build produces is the sanitized
+`tangem:discover` catalogue.
+
+**Tool schemas.** `tools/list` output was never publicly documented — which
+is exactly what `tangem:discover` exists to bind privately (first success
+criterion above). For any live variant the request surface still must show
+quote/fees/minimum/expiry before a request is ever formed (see gates).
