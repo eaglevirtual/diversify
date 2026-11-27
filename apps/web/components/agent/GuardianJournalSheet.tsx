@@ -27,6 +27,7 @@ export function GuardianJournalSheet({
   onNavigateToFund,
   onPreview,
   onReviewMove,
+  isReviewingMove = false,
 }: {
   sessionInfo: GuardianSessionInfo | null;
   events: GuardianProofEvent[];
@@ -40,6 +41,7 @@ export function GuardianJournalSheet({
   /** One-tap approval hand-off — present only when the suggestion is a
    *  move the user can sign in their own wallet. */
   onReviewMove?: () => void;
+  isReviewingMove?: boolean;
 }) {
   return (
     <div className="space-y-4">
@@ -79,9 +81,10 @@ export function GuardianJournalSheet({
             <button
               type="button"
               onClick={onReviewMove}
-              className="mt-3 w-full min-h-tap rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors"
+              disabled={isReviewingMove}
+              className="mt-3 w-full min-h-tap rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold transition-colors"
             >
-              Review this move →
+              {isReviewingMove ? "Checking live quote…" : "Review this move →"}
             </button>
           )}
         </div>

@@ -2928,3 +2928,50 @@ payment urgency, canonical USDm/EURm/BRLm naming behind compatibility aliases,
 currency → asset → route abstraction for a multi-issuer Celo liquidity
 landscape, and governance monitoring before treating legacy local FX pools as
 long-term minting or deep-liquidity infrastructure.
+
+#### Quote-aware manual cycle review and Exchange handoff (2026-11-26)
+
+Closed the manual/autonomous execution asymmetry. The default one-tap path no
+longer treats a cycle recommendation's static text, fiat estimate, or embedded
+contract amount as executable evidence. `POST
+/api/agent/business/cycle-protection-preview` is an authenticated read-only
+preview scoped by the signature-derived wallet and exact saved cycle id. It
+reuses the autonomous execution planner: fresh dated FX evidence derives the
+hard input-authority ceiling, the live Mento route must be tradable, the quote
+sizes input against the capped USDm output target, and the wallet's raw
+local-stable balance is checked against the final quote-sized input. The
+response carries input/output amounts, authority ceiling, expected output,
+target-output vs input-authority sizing constraint, route hops, pool types,
+pool addresses, cached route cost where available, FX snapshot date, market
+schedule metadata, and a canonical Exchange prefill only when executable.
+
+The payment-cycle inspector now renders that live execution check. Ready
+previews expose **Review protection in Exchange** with the exact
+token-denominated input; blocked states (`market-closed`, `trading-paused`,
+`route-missing`, `quote-unavailable`, unsupported currency/target, invalid
+bound, stale FX, unavailable or insufficient balance) render the reason and
+never prefill Exchange. Opening a saved payment uses cached wallet auth only,
+so it cannot trigger a surprise wallet signature; an explicit retry may sign.
+The same preview backs the Guardian object's **Review this move** CTA: tapping
+it re-fetches live evidence, hands Exchange only a ready exact quote-sized
+input, and otherwise fails closed into the focused payment-cycle inspector.
+The CTA/journal button exposes the checking state and a ref guards duplicate
+taps.
+
+The funding rule was tightened at the same time: the fiat-derived ceiling is
+an authority bound, not a required input amount. Because a favorable live
+route can reach the protected output with less input, autonomous and manual
+funding checks now compare the wallet balance with the final quote-sized input
+rather than rejecting any balance below the fiat ceiling. A worse route still
+keeps the input-authority ceiling binding and records partial expected
+coverage.
+
+Regression coverage includes target-output and input-authority manual sizing,
+exact Exchange handoff amounts, market closure, paused routes, missing routes,
+unavailable quotes, unsupported currencies, stale FX, insufficient final
+funding, wallet-auth caching/no-surprise-signature behavior, authenticated API
+ownership, generic upstream failure handling, static cycle-contract evidence
+never being trusted, blocked/error fallback to the cycle inspector, and the
+post-quote funding rule. Full suite after the slice: 386 files / 3,591 tests.
+`pnpm check-swap-routes` met all expectations; unrelated serverless-proxy
+1inch URL warnings remain pre-existing CLI noise.

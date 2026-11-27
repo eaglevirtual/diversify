@@ -670,7 +670,10 @@ function ConnectedAgent({
     // A pending Guardian proposal owns the single CTA — "Review this move"
     // hands it to the Exchange ticket for the user's own signature.
     if (g.pendingMove) {
-      return { label: "Review this move →", action: g.reviewPendingMove };
+      return {
+        label: g.isReviewingMove ? "Checking live quote…" : "Review this move →",
+        action: g.reviewPendingMove,
+      };
     }
     if (g.guardianState === "monitoring") {
       return {
@@ -823,6 +826,7 @@ function ConnectedAgent({
               onNavigateToFund={onNavigateToFund}
               onPreview={() => void g.runPreview()}
               onReviewMove={g.pendingMove ? g.reviewPendingMove : undefined}
+              isReviewingMove={g.isReviewingMove}
             />
           ) : sel === "settings" ? (
             <AutomationSettings

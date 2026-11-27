@@ -318,7 +318,27 @@ execution still builds fresh Mento calldata at the swap boundary. It does mean
 the Guardian never silently falls back to stale fiat arithmetic when no live
 executable route exists.
 
-### 5. Heartbeat run record carries data provenance
+### 5. Manual cycle review uses the same live quote boundary
+
+The default one-tap path is not a weaker execution rail. A cycle-monitor
+recommendation becomes a live-review move: when the user taps **Review this
+move**, the client calls the authenticated read-only cycle-protection preview
+instead of trusting the recommendation's static text or any embedded amount.
+The preview verifies ownership of the saved cycle, fresh fiat FX evidence, the
+wallet's raw local-stable balance, live Mento route tradability, and the final
+quote-sized input. Only a ready preview hands Exchange the exact token amount;
+Exchange then re-quotes before the user signs.
+
+The payment-cycle inspector renders the same evidence: input/output, which
+constraint sized the move, FX snapshot date, route/pool type and address, and
+checked-at provenance. Market closure, paused or missing routes, unavailable
+quotes, stale FX, unsupported rails, and insufficient balances render as
+blocked states with no Exchange prefill. Opening a saved payment uses cached
+wallet auth only — no surprise signature prompt — while an explicit retry may
+sign. This keeps review-time evidence honest without turning it into an
+execution guarantee.
+
+### 6. Heartbeat run record carries data provenance
 
 Companion to the market-fallback honesty fix: the heartbeat's run summary
 records which data sources were live (`defillama` / `coingecko` / `worldBank`)

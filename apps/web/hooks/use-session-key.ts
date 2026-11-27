@@ -170,6 +170,8 @@ export interface GuardianSessionInfo {
         source: string;
         action?: string;
         targetToken?: string;
+        /** Purchase-cycle dedupe key for cycle-monitor recommendations. */
+        cycleId?: string;
         targetChainId?: number;
         oneLiner?: string;
         reasoning?: string;

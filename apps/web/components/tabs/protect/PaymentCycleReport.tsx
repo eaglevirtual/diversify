@@ -5,7 +5,7 @@
  * /fx-drag-calculator is now a doorway into "Last cycle".
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import type { FxCycleReportResponse } from '@/pages/api/agent/fx-cycle-report';
 import { usePaymentCycleDraft } from '@/hooks/use-payment-cycle';
@@ -42,6 +42,8 @@ import { useCountUp } from '@/hooks/use-count-up';
 import { haptics } from '@/lib/haptics';
 import { reveal, springPop } from '@/lib/motion-tokens';
 import { apiUrl } from '@/lib/api-url';
+import type { CycleProtectionPreview } from '@diversifi/shared/src/types/cycle-protection-preview';
+import { fetchCycleProtectionPreview } from '@/lib/cycle-protection-preview-client';
 
 function PaymentScenarioReading({ comparison, currency }: { comparison: PaymentScenarioComparison; currency: string }) {
   const { hidden } = useBalanceVisibility();
@@ -339,7 +341,7 @@ export function PaymentCycleReport({
     setCycleAutoExecution,
     error: cyclesError,
   } = usePurchaseCycles(address, signMessage);
-  const { focusedCycleId, setFocusedCycleId } = useNavigation();
+  const { focusedCycleId, setFocusedCycleId, navigateToSwap } = useNavigation();
   const [report, setReport] = useState<FxCycleReportResponse | null>(null);
   const [savedCycleId, setSavedCycleId] = useState<string | null>(null);
   const [reportSaved, setReportSaved] = useState(false);
@@ -349,6 +351,10 @@ export function PaymentCycleReport({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [cycleConsentSaving, setCycleConsentSaving] = useState(false);
+  const [protectionPreview, setProtectionPreview] = useState<CycleProtectionPreview | null>(null);
+  const [protectionPreviewState, setProtectionPreviewState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [protectionPreviewError, setProtectionPreviewError] = useState<string | null>(null);
+  const protectionPreviewRequestRef = useRef(0);
   const reportRef = useRef(report);
   reportRef.current = report;
   const addressRef = useRef(address);
@@ -367,6 +373,7 @@ export function PaymentCycleReport({
   // Consent copy must show the exact cap the user typed, including cents;
   // the privacy switch still masks it like any other money figure.
   const formatProtectionMoney = (value: number) => hidden ? MONEY_MASK : formatUsdAmount(value);
+  const formatPreviewTokenAmount = (value: string) => hidden ? MONEY_MASK : value;
 
   useEffect(() => {
     if (previousAddress.current === address) return;
@@ -388,6 +395,61 @@ export function PaymentCycleReport({
     setMaxProtectionInput('');
     setSavedReading(false);
     setError(null);
+  };
+
+  const refreshProtectionPreview = useCallback(async (options: { interactive?: boolean } = {}) => {
+    const requestId = ++protectionPreviewRequestRef.current;
+    if (sample || !address || !savedCycleId || !reportSaved || !monitoringEnabled) {
+      setProtectionPreview(null);
+      setProtectionPreviewState('idle');
+      setProtectionPreviewError(null);
+      return;
+    }
+    setProtectionPreviewState('loading');
+    setProtectionPreviewError(null);
+    try {
+      // Cached wallet auth only — opening a saved payment must never trigger
+      // a surprise signature prompt. Enabling monitoring already required one.
+      const preview = await fetchCycleProtectionPreview({
+        cycleId: savedCycleId,
+        userAddress: address,
+        signMessage: options.interactive ? signMessage : undefined,
+      });
+      if (requestId !== protectionPreviewRequestRef.current) return;
+      setProtectionPreview(preview);
+      setProtectionPreviewState('ready');
+    } catch (err) {
+      if (requestId !== protectionPreviewRequestRef.current) return;
+      setProtectionPreview(null);
+      setProtectionPreviewState('error');
+      setProtectionPreviewError(err instanceof Error ? err.message : 'Live protection preview unavailable');
+    }
+  }, [sample, address, signMessage, savedCycleId, reportSaved, monitoringEnabled]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      if (cancelled) return;
+      await refreshProtectionPreview();
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshProtectionPreview]);
+
+  const openProtectionInExchange = () => {
+    if (protectionPreview?.status !== 'ready' || !protectionPreview.prefill) return;
+    const prefill = protectionPreview.prefill;
+    navigateToSwap({
+      fromToken: prefill.fromToken,
+      toToken: prefill.toToken,
+      amount: prefill.amount,
+      fromChainId: prefill.fromChainId,
+      toChainId: prefill.toChainId,
+      reason: prefill.reason,
+      origin: { source: 'guardian' },
+    });
   };
   // When the drawer's open_cycle_review handler sets focusedCycleId,
   // scroll the matching saved-cycle row into view and pulse-highlight it
@@ -1018,8 +1080,84 @@ export function PaymentCycleReport({
             </button>
           </motion.p>
           <p className="text-xs text-ink-muted">The payment cap is a proposal ceiling, not trade permission. Stop monitoring to change it. {approvalBoundary}</p>
+
+          <div className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white/80 dark:bg-gray-900/60 p-3 space-y-2" data-testid="cycle-protection-preview">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-3xs font-black uppercase tracking-wider text-gray-500">Live execution check</p>
+              {protectionPreviewState !== 'loading' && (
+                <button
+                  type="button"
+                  onClick={() => void refreshProtectionPreview({ interactive: true })}
+                  className="min-h-11 px-2 text-3xs font-bold uppercase tracking-wide text-action"
+                >
+                  Refresh
+                </button>
+              )}
+            </div>
+
+            {protectionPreviewState === 'loading' && (
+              <p className="text-xs text-ink-muted">Checking the live Mento route and wallet balance…</p>
+            )}
+            {protectionPreviewState === 'error' && (
+              <div className="space-y-2">
+                <p className="text-xs text-red-600 dark:text-red-400" role="alert">
+                  Live execution check failed: {protectionPreviewError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void refreshProtectionPreview({ interactive: true })}
+                  className="min-h-tap w-full rounded-xl bg-action-fill text-white text-sm font-bold"
+                >
+                  Retry live check
+                </button>
+              </div>
+            )}
+
+            {protectionPreview?.status === 'ready' && protectionPreview.input && protectionPreview.output && protectionPreview.route && (
+              <div className="space-y-2">
+                <p className="text-sm font-semibold text-ink">
+                  {formatPreviewTokenAmount(protectionPreview.input.amountInDisplay)} {protectionPreview.input.exchangeToken} → ≈{formatPreviewTokenAmount(protectionPreview.output.expectedAmountOutDisplay)} {protectionPreview.output.token}
+                </p>
+                <p className="text-2xs text-gray-500 dark:text-gray-400 leading-relaxed">
+                  {protectionPreview.output.sizingConstraint === 'target-output'
+                    ? 'The protected output target sized the input.'
+                    : 'The live route cannot reach the full target within authority, so the payment authority ceiling sized the input.'}{' '}
+                  Authority ceiling: {formatPreviewTokenAmount(protectionPreview.input.maxAmountInDisplay)} {protectionPreview.input.exchangeToken}
+                  {protectionPreview.fx ? ` at ${protectionPreview.fx.localPerUsd.toLocaleString('en-US', { maximumFractionDigits: 6 })} ${protectionPreview.localCurrency}/USD from the ${protectionPreview.fx.rateDate} FX snapshot` : ''}. Verified wallet balance: {formatPreviewTokenAmount(protectionPreview.input.balanceDisplay)} {protectionPreview.input.exchangeToken}.
+                </p>
+                <details className="text-2xs text-gray-500 dark:text-gray-400">
+                  <summary className="min-h-11 cursor-pointer font-semibold text-action">Route evidence</summary>
+                  <div className="pt-1 space-y-1">
+                    <p>
+                      {protectionPreview.route.hops} hop{protectionPreview.route.hops === 1 ? '' : 's'} via{' '}
+                      {protectionPreview.route.poolTypes.map((type, index) => `${type} pool ${protectionPreview.route?.poolAddresses[index]}`).join(' → ')}
+                      {protectionPreview.route.costPercent != null ? ` · cached route cost ${protectionPreview.route.costPercent}%` : ''}
+                    </p>
+                    <p>Read-only evidence checked {protectionPreview.checkedAt}. Exchange re-quotes before you sign; this is not a guaranteed execution price.</p>
+                  </div>
+                </details>
+                <button
+                  type="button"
+                  onClick={openProtectionInExchange}
+                  className="min-h-tap w-full rounded-xl bg-action-fill hover:bg-action-fill-hover text-white text-sm font-bold"
+                >
+                  Review protection in Exchange
+                </button>
+              </div>
+            )}
+
+            {protectionPreview?.status === 'blocked' && (
+              <div className="space-y-1">
+                <p className="text-xs font-semibold text-amber-700 dark:text-amber-300">Protection is not executable right now</p>
+                <p className="text-2xs text-gray-500 dark:text-gray-400 leading-relaxed">
+                  {protectionPreview.blocked?.reason ?? 'No executable route is available.'} Guardian will not prefill Exchange from unavailable evidence.
+                </p>
+              </div>
+            )}
+          </div>
+
           {onAskGuardian && (
-            <button type="button" onClick={explainReport} className="min-h-tap w-full rounded-xl bg-action-fill text-white text-sm font-bold">
+            <button type="button" onClick={explainReport} className="min-h-tap text-xs font-semibold text-action">
               Review with Guardian
             </button>
           )}

@@ -48,6 +48,11 @@ const CYCLE_INPUT_TOKEN_BY_CURRENCY: Record<string, string> = {
   BRL: 'cREAL',
 };
 
+/** Mento local-stable input asset for a supported payment currency, if one exists. */
+export function cycleProtectionInputTokenForCurrency(currency: string | null | undefined): string | null {
+  return CYCLE_INPUT_TOKEN_BY_CURRENCY[(currency || '').toUpperCase().trim()] ?? null;
+}
+
 export interface CycleVaultAllocation {
   token: string;
   /** Raw ERC-20 base units held by the user's wallet/vault snapshot. */
@@ -90,13 +95,27 @@ export interface CycleExecutionPlan {
   executionQuote?: CycleMentoExecutionQuote;
 }
 
+/** Exact raw balance for the cycle input token in a vault allocation snapshot. */
+export function cycleProtectionAllocationBalance(
+  allocations: CycleVaultAllocation[] | null | undefined,
+  tokenIn: string,
+): bigint | null {
+  const allocation = allocations?.find(
+    (item) => item.chainId === CELO_MAINNET_CHAIN_ID && item.token.toLowerCase() === tokenIn.toLowerCase(),
+  );
+  try {
+    return allocation?.amount ? BigInt(allocation.amount) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function deriveCycleExecutionPlan(args: {
   localCurrency: string | null | undefined;
   targetAmountUsd: number;
   maxProtectionAmountUsd?: number | null;
   conversion?: LocalStableConversion | null;
   permissionChainId: number | null | undefined;
-  allocations: CycleVaultAllocation[] | null | undefined;
 }): { kind: 'ready'; plan: CycleExecutionPlan } | { kind: 'unsupported'; reason: string } {
   if (args.permissionChainId !== CELO_MAINNET_CHAIN_ID) {
     return { kind: 'unsupported', reason: 'Cycle auto-execution currently supports Celo permissions only' };
@@ -142,19 +161,6 @@ export function deriveCycleExecutionPlan(args: {
   });
   if (!amountIn) {
     return { kind: 'unsupported', reason: `Could not convert the capped USD amount into ${tokenIn} without rounding authority upward` };
-  }
-
-  const allocation = args.allocations?.find(
-    (item) => item.chainId === CELO_MAINNET_CHAIN_ID && item.token.toLowerCase() === tokenIn.toLowerCase(),
-  );
-  let availableBaseUnits: bigint | null = null;
-  try {
-    availableBaseUnits = allocation?.amount ? BigInt(allocation.amount) : null;
-  } catch {
-    availableBaseUnits = null;
-  }
-  if (availableBaseUnits == null || availableBaseUnits < BigInt(amountIn)) {
-    return { kind: 'unsupported', reason: `Vault does not hold enough ${tokenIn} for the protected payment amount` };
   }
 
   return {
@@ -235,10 +241,10 @@ function serializeExecutionQuote(quote: Awaited<ReturnType<typeof sizeMentoInput
  * the input instead of silently over-protecting; a worse pool rate leaves the
  * independent authority ceiling binding and records partial expected coverage.
  */
-async function applyLiveMentoQuoteSizing(
+export async function sizeCycleExecutionPlanWithLiveMentoQuote(
   plan: CycleExecutionPlan,
   now: Date,
-): Promise<{ kind: 'ready'; plan: CycleExecutionPlan } | { kind: 'unsupported'; reason: string }> {
+): Promise<{ kind: 'ready'; plan: CycleExecutionPlan } | { kind: 'unsupported'; reason: string; blocker?: ReturnType<typeof classifyMentoExecutionError> }> {
   const tokenOutMeta = CELO_TOKEN_ADDRESSES[plan.tokenOut];
   const targetAmountOut = usdToTokenBaseUnitsFloor(plan.amountUsd, tokenOutMeta?.decimals ?? 18);
   if (!targetAmountOut) {
@@ -270,6 +276,7 @@ async function applyLiveMentoQuoteSizing(
     return {
       kind: 'unsupported',
       reason: `${describeMentoExecutionBlocker(blocker)} — cycle protection is advisory-only.${reopening}`,
+      blocker,
     };
   }
 }
@@ -352,12 +359,18 @@ export async function loadCycleForExecution(
     maxProtectionAmountUsd: cycle.maxProtectionAmountUsd,
     conversion,
     permissionChainId: vault.chainId,
-    allocations: vault.allocations,
   });
   if (executionPlan.kind === 'unsupported') return executionPlan;
-  const quoteSized = await applyLiveMentoQuoteSizing(executionPlan.plan, now);
+  const quoteSized = await sizeCycleExecutionPlanWithLiveMentoQuote(executionPlan.plan, now);
   if (quoteSized.kind === 'unsupported') return quoteSized;
   const sizedPlan = quoteSized.plan;
+  const availableBaseUnits = cycleProtectionAllocationBalance(vault.allocations, sizedPlan.tokenIn);
+  if (availableBaseUnits == null || availableBaseUnits < BigInt(sizedPlan.amountIn)) {
+    return {
+      kind: 'unsupported',
+      reason: `Vault does not hold enough ${sizedPlan.tokenIn} for the quote-sized protection input`,
+    };
+  }
   const amountUsd = sizedPlan.amountUsd;
   const totalUsd = cycle.targetAmountUsd;
   const partialLine = amountUsd < totalUsd ? ` of the ${formatUsdAmount(totalUsd)} payment` : '';

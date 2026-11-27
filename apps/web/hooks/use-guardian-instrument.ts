@@ -9,7 +9,7 @@
  * the object and the two inspector sheets share one copy.
  */
 
-import { useState, useMemo, useCallback, useEffect } from "react";
+import { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import { useAgentStatus } from "./use-agent-status";
 import { useAgentActivities } from "./use-agent-activities";
 import { useAgentAnalysis } from "./use-agent-analysis";
@@ -27,7 +27,8 @@ import type { GuardianProofEvent } from "../components/agent/GuardianJournalTab"
 import { useWDKAgent } from "./use-wdk-agent";
 import { useSharedMultichainBalances } from "../context/app/PortfolioContext";
 import { useNavigation } from "../context/app/NavigationContext";
-import { guardianProposalPrefill } from "../lib/guardian-proposal-prefill";
+import { guardianPendingMove, type GuardianPendingMove } from "../lib/guardian-proposal-prefill";
+import { reviewGuardianCycleProtectionMove } from "../lib/guardian-cycle-protection-review";
 import { GRANT_ELIGIBLE_CHAIN_IDS, guardianSessionAddress } from "../lib/erc7715-client-grant";
 import {
   ARBITRUM_CHAIN_ID,
@@ -96,7 +97,7 @@ export function useGuardianInstrument({
     : chatThinkingStep;
   useExperience();
   const { recentReceipts: wdkReceipts } = useWDKAgent();
-  const { address, chainId } = useWalletContext();
+  const { address, chainId, signMessage } = useWalletContext();
 
   const isWDK = config.walletProvider === "TETHER_WDK";
   const [hasTokenVault, setHasTokenVault] = useState(false);
@@ -511,15 +512,48 @@ export function useGuardianInstrument({
 
   // The pending proposal is the one-tap surface: "Review this move →" hands
   // the pair/amount to the Exchange ticket for the user's own signature.
-  const { navigateToSwap } = useNavigation();
-  const pendingMove = useMemo(() => {
+  const { navigateToSwap, navigateWithIntent, setFocusedCycleId } = useNavigation();
+  const [isReviewingMove, setIsReviewingMove] = useState(false);
+  const reviewingMoveRef = useRef(false);
+  const pendingMove = useMemo<GuardianPendingMove | null>(() => {
     const rec = sessionInfo?.latestRecommendation;
-    return rec ? guardianProposalPrefill(rec) : null;
+    return rec ? guardianPendingMove(rec) : null;
   }, [sessionInfo?.latestRecommendation]);
-  const reviewPendingMove = useCallback(() => {
-    if (!pendingMove) return;
-    navigateToSwap(pendingMove);
-  }, [pendingMove, navigateToSwap]);
+
+  const openCycleInspector = useCallback((cycleId: string) => {
+    navigateWithIntent('protect', { source: 'guardian', lens: 'cycle' });
+    setFocusedCycleId(cycleId);
+  }, [navigateWithIntent, setFocusedCycleId]);
+
+  const reviewPendingMove = useCallback(async () => {
+    if (!pendingMove || reviewingMoveRef.current) return;
+    if (!('kind' in pendingMove)) {
+      navigateToSwap(pendingMove);
+      return;
+    }
+
+    // Cycle protection is the quote-sensitive path: never hand Exchange a
+    // fiat-estimated token amount. Re-check the live Mento route, output cap,
+    // and wallet balance at the moment the user asks to review. Any blocker
+    // fails closed to the payment-cycle inspector, which renders the reason.
+    reviewingMoveRef.current = true;
+    setIsReviewingMove(true);
+    try {
+      if (!address) throw new Error('Connect your wallet first');
+      await reviewGuardianCycleProtectionMove({
+        cycleId: pendingMove.cycleId,
+        userAddress: address,
+        signMessage,
+        navigateToSwap,
+        openCycleInspector,
+      });
+    } catch {
+      openCycleInspector(pendingMove.cycleId);
+    } finally {
+      reviewingMoveRef.current = false;
+      setIsReviewingMove(false);
+    }
+  }, [pendingMove, address, signMessage, navigateToSwap, openCycleInspector]);
 
   // GUARDIAN tier = the user opted into the wallet-enforced limit; the loop
   // may execute without a per-move signature. Everything else is proposal-only.
@@ -584,6 +618,7 @@ export function useGuardianInstrument({
     anchorByTxHash,
     pendingMove,
     reviewPendingMove,
+    isReviewingMove,
     // The Guardian's latest call — the one-liner (or raw reasoning) of the
     // most recent recommendation; the object's "Latest call" line.
     latestCall:

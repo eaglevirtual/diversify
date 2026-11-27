@@ -71,3 +71,33 @@ export function guardianProposalPrefill(rec: {
     origin,
   };
 }
+
+export interface GuardianCycleProtectionReviewMove {
+  kind: "cycle-protection-review";
+  cycleId: string;
+  reason?: string;
+}
+
+export type GuardianPendingMove = SwapPrefill | GuardianCycleProtectionReviewMove;
+
+/**
+ * Resolve the pending Guardian move. Ordinary swap proposals keep their typed
+ * prefill; cycle-monitor proposals deliberately do NOT use their fiat-sized
+ * contract amount. They become a live-review move whose exact input is fetched
+ * from the authenticated cycle-protection preview at tap time.
+ */
+export function guardianPendingMove(rec: Parameters<typeof guardianProposalPrefill>[0] & {
+  source?: string;
+  cycleId?: string;
+}): GuardianPendingMove | null {
+  if (rec.source === "cycle-monitor" && typeof rec.cycleId === "string" && rec.cycleId.length > 0) {
+    return {
+      kind: "cycle-protection-review",
+      cycleId: rec.cycleId,
+      reason: rec.oneLiner ?? rec.reasoning,
+    };
+  }
+  const prefill = guardianProposalPrefill(rec);
+  if (prefill) return prefill;
+  return null;
+}

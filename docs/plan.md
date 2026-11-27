@@ -332,8 +332,9 @@ MCP read, pairing, write, or signing path entered the app.
 Execution-integrity follow-up shipped: Celo cycle auto-execution no longer
 treats local-stable token units as USD units. `deriveCycleExecutionPlan` now
 sizes `amountIn` in raw KESm/COPm/PHPm/cREAL base units from a fresh dated FX
-snapshot, floors at token precision instead of widening authority, and checks
-that raw amount against live wallet balances. Missing or stale rates,
+snapshot and floors at token precision instead of widening authority. Funding
+sufficiency is checked against the final quote-sized raw input — not the fiat
+ceiling — because a favorable live route may require less input. Missing or stale rates,
 unsupported currencies, non-USD payment targets, and unfunded balances all
 fail closed to advisory. The Guardian loop executes the plan's exact
 token-denominated input, and permission accounting independently revalues that
@@ -363,19 +364,35 @@ MarketHoursBreaker schedule (Friday 21:00 UTC → Sunday 23:00 UTC, Dec 25/Jan 1
 and after 22:00 UTC on Dec 24/31) is exposed only as UX/evidence metadata — it
 can explain a scheduled reopening, but never substitutes for the live quote.
 
-Remaining Mento boundary: the sizing quote is a fresh router quote, not a
-guarantee that the later transaction cannot revert if market state changes
-before inclusion. Execution still builds fresh Mento calldata at the swap
-boundary. Legacy local FX pools are transitional infrastructure and may be
+**Manual one-tap parity shipped.** The default review path now uses the same
+live sizing boundary as autonomous execution. `POST
+/api/agent/business/cycle-protection-preview` is an authenticated, read-only
+preview owned by the signature-derived wallet: it verifies the saved cycle,
+fresh FX evidence, live wallet balance, route tradability, final quote-sized
+input, expected USDm output, pool type/address evidence, and the constraint
+that sized the move. The payment-cycle inspector renders that evidence and
+only exposes **Review protection in Exchange** when the preview is executable;
+`market-closed`, `trading-paused`, `route-missing`, `quote-unavailable`,
+unsupported currency/target, stale FX, and unfunded states fail closed without
+an Exchange prefill. Opening a saved payment uses cached wallet auth only, so
+it never causes a surprise signature prompt; an explicit retry may sign. A
+Guardian cycle proposal's **Review this move** re-fetches the live preview at
+tap time and never trusts static swap evidence embedded in the recommendation.
+The handoff amount is the exact token-denominated quote-sized input, not a USD
+cap treated as a source amount. Exchange still re-quotes before the wallet
+signature.
+
+Remaining Mento boundary: neither the autonomous sizing quote nor the manual
+review quote guarantees that a later transaction cannot revert if market state
+changes before inclusion. Execution still builds fresh Mento calldata at the
+swap boundary. Legacy local FX pools are transitional infrastructure and may be
 thin or migration-constrained; route type must remain visible in evidence and
 unsupported/closed/paused states must stay advisory rather than falling back
-to stale fiat arithmetic. The manual one-tap Exchange ticket still needs
-quote-aware local-stable prefill before it can be treated as the same
-execution semantics.
+to stale fiat arithmetic.
 
-**Next Mento/Celo work, in order.** (1) Surface market state in the payment
-cycle and Guardian journal before the payment window becomes urgent — the
-documented market-hours schedule can explain a likely reopening, but live
+**Next Mento/Celo work, in order.** (1) Extend the payment inspector's live
+market/route state into the Guardian journal and timely payment reminders —
+the documented market-hours schedule can explain a likely reopening, but live
 route/oracle state remains authoritative. (2) Finish token-name
 canonicalization: USDm/EURm/BRLm are the current Mento brands, while legacy
 cUSD/cEUR/cREAL keys remain compatibility aliases; contract addresses stay
@@ -395,9 +412,6 @@ per-day. Only then consider multi-move coverage schedules, measured eligible
 balances, or wallet-specific approval adapters. Tangem remains a possible
 approval/execution adapter and separate distribution experiment until its write
 schemas, quote terms, lifecycle states, and revocation model are proven.
-Cycle proposals still open the saved-payment review rather than prefilling an
-Exchange ticket; a manual one-tap path needs a verified local-stable amount/FX
-quote, not a naive USD-cap-as-source-amount handoff.
 
 Remaining: the importer `FinancialStrategy` archetype (config sketch + Shield ring
 morph, no new tabs — the archetype lives inside the existing app until demand

@@ -182,13 +182,12 @@ function mockFindOne(doc: object | null) {
 }
 
 describe('deriveCycleExecutionPlan', () => {
-  it('returns a KESm→cUSD plan for a KES cycle with sufficient Celo allocation', () => {
+  it('returns a KESm→cUSD plan for a supported KES cycle', () => {
     const result = deriveCycleExecutionPlan({
       localCurrency: 'KES',
       targetAmountUsd: 5000,
       conversion: KES_CONVERSION,
       permissionChainId: CELO,
-      allocations: KES_VAULT.allocations,
     });
     expect(result).toEqual({
       kind: 'ready',
@@ -212,7 +211,6 @@ describe('deriveCycleExecutionPlan', () => {
       maxProtectionAmountUsd: 2000,
       conversion: KES_CONVERSION,
       permissionChainId: CELO,
-      allocations: [allocationFor('KESm', 2500, 129)],
     });
     expect(result.kind).toBe('ready');
     if (result.kind === 'ready') expect(result.plan.amountUsd).toBe(2000);
@@ -225,7 +223,6 @@ describe('deriveCycleExecutionPlan', () => {
       maxProtectionAmountUsd: 5000.01,
       conversion: KES_CONVERSION,
       permissionChainId: CELO,
-      allocations: KES_VAULT.allocations,
     });
     expect(result.kind).toBe('unsupported');
     if (result.kind === 'unsupported') expect(result.reason).toMatch(/cannot exceed/);
@@ -244,7 +241,6 @@ describe('deriveCycleExecutionPlan', () => {
         targetAmountUsd: 100,
         conversion: conversionFor(currency),
         permissionChainId: CELO,
-        allocations: [allocationFor(tokenIn, 200, LOCAL_PER_USD[currency])],
       });
       expect(result.kind, `${currency} should be executable`).toBe('ready');
       if (result.kind === 'ready') expect(result.plan.tokenIn).toBe(tokenIn);
@@ -257,7 +253,6 @@ describe('deriveCycleExecutionPlan', () => {
       targetAmountUsd: 5000,
       conversion: KES_CONVERSION,
       permissionChainId: CELO,
-      allocations: KES_VAULT.allocations,
     });
     expect(result.kind).toBe('ready');
   });
@@ -269,7 +264,6 @@ describe('deriveCycleExecutionPlan', () => {
         targetAmountUsd: 5000,
         conversion: KES_CONVERSION,
         permissionChainId: chainId,
-        allocations: KES_VAULT.allocations,
       });
       expect(result.kind, `chainId=${chainId} must not execute`).toBe('unsupported');
     }
@@ -282,31 +276,23 @@ describe('deriveCycleExecutionPlan', () => {
         targetAmountUsd: 5000,
         conversion: KES_CONVERSION,
         permissionChainId: CELO,
-        allocations: KES_VAULT.allocations,
       });
       expect(result.kind, `${currency} must stay advisory`).toBe('unsupported');
       if (result.kind === 'unsupported') expect(result.reason).toMatch(/advisory-only/);
     }
   });
 
-  it('is unsupported when the vault does not hold enough of the funding token', () => {
-    for (const allocations of [
-      [],
-      null,
-      undefined,
-      [allocationFor('KESm', 4999, 129)], // insufficient
-      [allocationFor('KESm', 6000, 129, 42161)], // wrong chain
-      [allocationFor('COPm', 6000, 4000)], // wrong token
-    ]) {
-      const result = deriveCycleExecutionPlan({
-        localCurrency: 'KES',
-        targetAmountUsd: 5000,
-        conversion: KES_CONVERSION,
-        permissionChainId: CELO,
-        allocations,
-      });
-      expect(result.kind).toBe('unsupported');
-    }
+  it('does not treat the fiat authority ceiling as required funding before live quote sizing', () => {
+    // A favorable pool can reach the protected output target with less input
+    // than the conservative fiat ceiling. Funding sufficiency is therefore a
+    // post-quote check in loadCycleForExecution, not part of plan derivation.
+    const result = deriveCycleExecutionPlan({
+      localCurrency: 'KES',
+      targetAmountUsd: 5000,
+      conversion: KES_CONVERSION,
+      permissionChainId: CELO,
+    });
+    expect(result.kind).toBe('ready');
   });
 
   it('is unsupported without a fresh conversion rate instead of treating token units as dollars', () => {
@@ -315,26 +301,9 @@ describe('deriveCycleExecutionPlan', () => {
       targetAmountUsd: 5000,
       conversion: null,
       permissionChainId: CELO,
-      allocations: KES_VAULT.allocations,
     });
     expect(result.kind).toBe('unsupported');
     if (result.kind === 'unsupported') expect(result.reason).toMatch(/No fresh verifiable KES\/USD rate/);
-  });
-
-  it('fails closed when stored allocation amounts are missing or malformed', () => {
-    for (const allocation of [
-      { token: 'KESm', valueUSD: 6000, chainId: CELO, amount: '' },
-      { token: 'KESm', valueUSD: 6000, chainId: CELO, amount: 'not-a-bigint' },
-    ]) {
-      const result = deriveCycleExecutionPlan({
-        localCurrency: 'KES',
-        targetAmountUsd: 5000,
-        conversion: KES_CONVERSION,
-        permissionChainId: CELO,
-        allocations: [allocation],
-      });
-      expect(result.kind).toBe('unsupported');
-    }
   });
 
 });
@@ -444,6 +413,41 @@ describe('loadCycleForExecution validity gate', () => {
     expect(result.context.protectionAmountUsd).toBe(2000);
     expect(result.context.executionPlan.amountUsd).toBe(2000);
     expect(result.context.reasoning).toMatch(/\$2,000 of the \$5,000 payment/);
+  });
+
+  it('executes when a favorable quote reduces the required input below the fiat authority ceiling', async () => {
+    mockFindOne(buildCycleDoc());
+    const result = await loadCycleForExecution(
+      '0xUSER',
+      'cycle1',
+      { chainId: CELO, allocations: [allocationFor('KESm', 3000, 129)] },
+      NOW,
+    );
+    expect(result.kind).toBe('ready');
+    if (result.kind !== 'ready') return;
+    const authorityInput = BigInt(baseUnitsForUsd(5000, 129));
+    expect(BigInt(result.context.executionPlan.amountIn)).toBe(authorityInput / 2n);
+  });
+
+  it('fails closed after quote sizing when the allocation is missing, malformed, or below the final input', async () => {
+    for (const allocations of [
+      [],
+      [{ token: 'KESm', valueUSD: 6000, chainId: CELO, amount: '' }],
+      [{ token: 'KESm', valueUSD: 6000, chainId: CELO, amount: 'not-a-bigint' }],
+      [allocationFor('KESm', 2499, 129)],
+      [allocationFor('KESm', 6000, 129, 42161)],
+      [allocationFor('COPm', 6000, 4000)],
+    ]) {
+      mockFindOne(buildCycleDoc());
+      const result = await loadCycleForExecution(
+        '0xUSER',
+        'cycle1',
+        { chainId: CELO, allocations },
+        NOW,
+      );
+      expect(result.kind).toBe('unsupported');
+      if (result.kind === 'unsupported') expect(result.reason).toMatch(/does not hold enough KESm/);
+    }
   });
 
   it('keeps the authority ceiling as input when the live pool quote is worse than the fiat reference', async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { guardianProposalPrefill } from "../guardian-proposal-prefill";
+import { guardianPendingMove, guardianProposalPrefill } from "../guardian-proposal-prefill";
 
 // The pending Guardian proposal is the one-tap approval surface: the CTA
 // hands the pair, amount, and origin to the Exchange ticket — the user's
@@ -89,5 +89,51 @@ describe("guardianProposalPrefill", () => {
       }),
     ).toBeNull();
     expect(guardianProposalPrefill({ action: "REBALANCE" })).toBeNull();
+  });
+
+  it("turns a cycle-monitor proposal without executable evidence into a live-review move", () => {
+    expect(
+      guardianPendingMove({
+        source: "cycle-monitor",
+        cycleId: "cycle-1",
+        action: "HOLD",
+        oneLiner: "KES payment protection needs review",
+      }),
+    ).toEqual({
+      kind: "cycle-protection-review",
+      cycleId: "cycle-1",
+      reason: "KES payment protection needs review",
+    });
+  });
+
+  it("never trusts static swap evidence embedded in a cycle-monitor proposal", () => {
+    expect(
+      guardianPendingMove({
+        source: "cycle-monitor",
+        cycleId: "cycle-1",
+        targetToken: "USDm",
+        tradeAmountUSD: 4000,
+        contract: {
+          action: {
+            type: "open_swap_review",
+            fromToken: "KESm",
+            toToken: "USDm",
+            chainId: 42220,
+            amount: "516000",
+          },
+        },
+      }),
+    ).toMatchObject({ kind: "cycle-protection-review", cycleId: "cycle-1" });
+  });
+
+  it("still prefers executable non-cycle proposal evidence over live cycle review", () => {
+    expect(
+      guardianPendingMove({
+        source: "advisor-analysis",
+        cycleId: "cycle-1",
+        targetToken: "KESm",
+        tradeAmountUSD: 25,
+      }),
+    ).toMatchObject({ toToken: "KESm", amount: "25" });
   });
 });
