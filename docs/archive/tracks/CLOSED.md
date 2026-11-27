@@ -1,9 +1,10 @@
 # Closed grant tracks and hackathons
 
-Nine tracks ran in parallel on one architecture. All are closed as of
-2026-10-03. This file says what each produced that is **still load-bearing**, so
-nobody has to re-derive it from `roadmap-log.md` — and what is dormant, so nobody
-re-animates it by accident.
+A series of grant tracks and hackathons ran in parallel on one architecture.
+The first nine closed as of 2026-10-03; later dated events are closed as their
+deadlines or build windows pass. This file says what each produced that is
+**still load-bearing**, so nobody has to re-derive it from `roadmap-log.md` —
+and what is dormant, so nobody re-animates it by accident.
 
 Forward work lives in [`../../plan.md`](../../plan.md). Nothing here is on it.
 
@@ -18,6 +19,8 @@ Forward work lives in [`../../plan.md`](../../plan.md). Nothing here is on it.
 | **Qwen MemoryAgent** | complete | Opt-in, consent-based Guardian memory: Tablestore/DashScope path, Function Compute proof, +38% on the memory eval. Memory stays default-off and keyed by the signature-verified address. | Nothing outstanding. |
 | **Enterprise tier (B2B)** | no licensing customer | `x-api-key` enterprise gateway + audit export; x402 settlement env-gated. | Zero paying customers. Do not describe B2B licensing as a revenue line in anything user-facing. |
 | **TypeSafe Signal Lens** | not a product track | Server-only structured review of public macro-source changes, shipped behind `ENABLE_TYPESAFE_SIGNAL_LENS=false`, free and non-authoritative — it never touches Guardian queueing, permissions or execution. | **Open decision, tracked in `plan.md` § 7:** run the shadow cohort, then decide whether to offer a visible opt-in lens or monetise broader coverage. Never monetise basic safety. |
+| **HackMeridian 2026-10** (Stellar, currencies, voice) | event/build window closed | Stellar testnet network mode, adapter hardening, multi-wallet connection, strict-send Exchange flow and receipt, Soroban ledger/smart-account policy reproductions, currency/voice interaction groundwork. Submission evidence: [`../submissions/hackmeridian-2026-10.md`](../submissions/hackmeridian-2026-10.md). | Stellar remains a testnet-only, flag-gated surface — not a production rail. ERC-7715-style wallet permission integration on Stellar, fiat redemption, and the Airwallex build-phase concept were not integrated; future payment/card rails are ordinary provider evaluation, not an event commitment. |
+| **TrendSpider Hackathon 2026-10** | deadline passed; no indicator shipped | The evaluation itself: it correctly separated the portable market-regime thresholds from the curated currency dataset that cannot be republished as a live indicator without a live source. | No TrendSpider indicator or store submission exists in this repository. Do not treat the dataset or classifier as a packaged trading-signal product without new evidence. |
 
 ## Two things worth remembering about this pattern
 

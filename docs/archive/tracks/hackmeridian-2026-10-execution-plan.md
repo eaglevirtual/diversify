@@ -1,9 +1,9 @@
 # HackMeridian: currencies, voice, and Stellar — two-developer execution plan
 
-> **Status:** ready for implementation; features below are proposed, not shipped.
+> **Status:** closed dated event plan. HackMeridian is over; the shipped
+> evidence is consolidated in [`../submissions/hackmeridian-2026-10.md`](../submissions/hackmeridian-2026-10.md)
+> and dated implementation history is in [`../../history/roadmap-log.md`](../../history/roadmap-log.md).
 > **Research checked:** 2026-10-25. **Deadline:** 2026-10-26, 12:00 Europe/Lisbon.
-> **Developer A:** Devin — product design, UI/UX, currency expression, voice, and application integration.
-> **Developer B:** Stellar developer — network adapter, wallet connection/signing, assets, quotes, transaction verification, and receipts.
 > **Location:** event execution material, deliberately outside the core documentation set. This plan does not change the product's positioning or declare a new production rail.
 
 ## 1. Decision and deliverable

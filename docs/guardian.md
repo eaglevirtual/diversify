@@ -165,7 +165,7 @@ something weaker.
   chains where the installed `@metamask/smart-accounts-kit` ships
   `getSmartAccountsEnvironment()` (`ERC7710_KIT_CHAIN_IDS`). Today that
   intersects to **Celo 42220, Celo Sepolia 11142220, Arbitrum 42161**.
-- **Stellar analogue (testnet, HackMeridian):** the same trust shape is
+- **Stellar analogue (testnet):** the same trust shape is
   proven on Stellar — an OpenZeppelin smart account whose sole signer is an
   external Ed25519 agent key, with an on-chain spending-limit policy
   installed on a `CallContract` context rule. The agent can only move funds

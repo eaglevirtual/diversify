@@ -886,7 +886,7 @@ Owner-only tools take `walletAuth { message, signature }` — the signed
 `buildWalletAuthMessage` (20-min TTL), verified server-side by
 `verifyWalletAuth` (extracted core of `require-wallet-auth.ts`).
 
-### 4.6 Stellar testnet artifacts (HackMeridian)
+### 4.6 Stellar testnet artifacts
 
 - **Soroban `RecommendationLedger`** — `contracts-stellar/` workspace
   (soroban-sdk 26, wasm32v1-none). Testnet contract
@@ -900,7 +900,7 @@ Owner-only tools take `walletAuth { message, signature }` — the signed
   `CABXBYJNZ7IUW4G3D6BND5YCAQF3ASSDMDAOKQQ63UYFSO7WUU2TIP5G` (2 XLM /
   17,280 ledgers). Proven: within-limit spend accepted, over-limit rejected
   (#3221). Repro: `pnpm stellar-policy-demo`.
-- Contract IDs and evidence txs are tabulated in `README.md` → HackMeridian.
+- Submission evidence transactions are tabulated in `archive/submissions/hackmeridian-2026-10.md`; operational IDs and reproduction commands remain here.
 - **Wallet layer** — `lib/stellar/wallet.ts`: `createWalletsKitBridge`
   (StellarWalletsKit 2.5 auth modal — Freighter, LOBSTR, xBull, Albedo,
   Hana, Rabet) is the default; `createFreighterBridge` (direct

@@ -1,7 +1,8 @@
 # TrendSpider Hackathon 2026 — track note
 
-> **Status: open** (deadline 2026-10-26). **Event material — not part of the core
-> doc set.** Source: https://trendspider.com/hackathon (fetched 2026-10-19).
+> **Status: closed** (deadline 2026-10-26 passed; no indicator shipped from this
+> repository). **Event material — not part of the core doc set.**
+> Source: https://trendspider.com/hackathon (fetched 2026-10-19).
 > Per the house rules, this lives in `archive/`; it must not leak a track narrative
 > into `guardian.md`, `product.md`, or `plan.md`. Nothing here is on the product
 > roadmap.
@@ -118,4 +119,4 @@ category with a separate judge pool — not the lead.
 
 ---
 
-*Added 2026-10-19. Open track — revisit after the deadline or on a go/no-go.*
+*Added 2026-10-19. Closed after the deadline with no indicator shipped; retained as the dated evaluation.*

@@ -1,5 +1,18 @@
 # Roadmap Log — historical waves & file deltas
 
+### Documentation consolidation: close the event layer (2026-11-27)
+
+The project-facing documentation now separates the product from completed
+event work. The root README is a concise product entry point; the dated
+HackMeridian Stellar evidence moved into
+`archive/submissions/hackmeridian-2026-10.md`; the HackMeridian and
+TrendSpider track records are closed; `archive/tracks/CLOSED.md` records
+what remains load-bearing and what is dormant; and Airwallex is framed as
+deferred provider evaluation rather than an open event build phase. Brand
+asset operations remain in `design-language.md`, while detailed Stellar
+operational IDs stay in `reference.md`. Documentation index rows were
+shortened so archive material is discoverable without becoming roadmap.
+
 ### One metal table, every carrier (2026-11-11)
 
 The medallion shipped as the share artefact's object and immediately
