@@ -1,17 +1,20 @@
 /**
- * Wallet sanctions screening — Chainalysis oracle first, HTTP API fallback.
+ * Wallet sanctions screening — optional HTTPS sanctions API, Chainalysis oracle,
+ * and Chainalysis HTTP API fallback.
  *
- * Primary source is the keyless on-chain oracle Chainalysis publishes at
+ * Legacy on-chain source is the keyless oracle Chainalysis published at
  * 0x40C57923924B5c5c5455c48D93317139ADDaC8fb (`isSanctioned(address) → bool`,
- * same address on Celo and Arbitrum; it tracks US/EU/UN designations — a
- * public best-effort list Chainalysis does not guarantee for accuracy or
- * timeliness). Reads go through our RPC providers: Celo first, Arbitrum if
- * the first read fails. An EVM address is identical on every chain, so one
- * successful read screens the wallet everywhere.
+ * same address on Celo and Arbitrum). Note: Chainalysis stopped updating its
+ * public sanctions oracle contracts in March 2026, so designations and removals
+ * after that cutoff will not appear in on-chain reads.
  *
- * Fallback: only when BOTH oracle reads fail AND CHAINALYSIS_SANCTIONS_API_KEY
- * is set, the free HTTP API — GET public.chainalysis.com/api/v1/address/{addr},
- * header X-API-Key; a non-empty `identifications` array = sanctioned.
+ * Opt-in replacement: set SANCTIONS_API_URL (HTTPS origin, e.g.
+ * https://eaglevirtual.com — keyless GET /v1/check/{addr}?only=sanctions across
+ * 10 official government sanctions lists; optional SANCTIONS_API_KEY Bearer
+ * header) to screen against live updates ahead of the legacy oracle.
+ *
+ * Legacy fallback: when SANCTIONS_API_URL is unset, BOTH oracle reads fail, AND
+ * CHAINALYSIS_SANCTIONS_API_KEY is set, calls GET public.chainalysis.com/api/v1/address/{addr}.
  *
  * Contract: never throws, never blocks product flow on an outage. Results:
  *   clear       — screened, not listed
@@ -28,7 +31,11 @@ import { ethers } from 'ethers';
 import { ProviderFactoryService } from '../swap/provider-factory.service';
 
 export type ScreeningStatus = 'clear' | 'blocked' | 'unavailable';
-export type ScreeningSource = 'oracle-celo' | 'oracle-arbitrum' | 'api';
+export type ScreeningSource =
+  | 'oracle-celo'
+  | 'oracle-arbitrum'
+  | 'api'
+  | 'sanctions-api';
 export interface ScreeningResult {
   status: ScreeningStatus;
   reason?: string;
@@ -113,6 +120,68 @@ async function screenViaApi(address: string, key: string): Promise<ScreeningResu
   }
 }
 
+interface SanctionsApiResponse {
+  sanctions?: {
+    complete?: unknown;
+    status?: unknown;
+  };
+}
+
+async function screenViaSanctionsApi(
+  address: string,
+  rawBaseUrl: string,
+  apiKey?: string,
+): Promise<ScreeningResult> {
+  let base: URL;
+  try {
+    base = new URL(rawBaseUrl.trim());
+  } catch {
+    return { status: 'unavailable', reason: 'invalid_sanctions_api_url' };
+  }
+  if (base.protocol !== 'https:' || base.username || base.password) {
+    return { status: 'unavailable', reason: 'invalid_sanctions_api_url' };
+  }
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const endpoint = new URL(
+    `${basePath}/v1/check/${encodeURIComponent(address)}?only=sanctions`,
+    base.origin,
+  );
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  const trimmedKey = apiKey?.trim();
+  if (trimmedKey) headers.Authorization = `Bearer ${trimmedKey}`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { status: 'unavailable', reason: `http_${res.status}` };
+    }
+    const body = (await res.json()) as SanctionsApiResponse;
+    if (body.sanctions?.complete !== true) {
+      return { status: 'unavailable', reason: 'incomplete_coverage' };
+    }
+    if (body.sanctions.status === 'SANCTIONED') {
+      return { status: 'blocked', source: 'sanctions-api' };
+    }
+    if (
+      body.sanctions.status === 'NONE' ||
+      body.sanctions.status === 'UNSANCTIONED'
+    ) {
+      return { status: 'clear', source: 'sanctions-api' };
+    }
+    return { status: 'unavailable', reason: 'unexpected_status' };
+  } catch {
+    return { status: 'unavailable', reason: 'request_failed' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export async function screenAddress(address: string): Promise<ScreeningResult> {
   if (!address || !ethers.utils.isAddress(address)) {
     return { status: 'unavailable', reason: 'invalid_address' };
@@ -124,6 +193,23 @@ export async function screenAddress(address: string): Promise<ScreeningResult> {
     return { status: hit.status, source: hit.source };
   }
   cache.delete(cacheKey);
+
+  const sanctionsApiUrl = process.env.SANCTIONS_API_URL?.trim();
+  if (sanctionsApiUrl) {
+    const result = await screenViaSanctionsApi(
+      address,
+      sanctionsApiUrl,
+      process.env.SANCTIONS_API_KEY,
+    );
+    if (result.status === 'clear' || result.status === 'blocked') {
+      cache.set(cacheKey, {
+        status: result.status,
+        source: 'sanctions-api',
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
+    }
+    return result;
+  }
 
   let oracleFailed = false;
   for (const { chainId, source } of ORACLE_CHAINS) {
